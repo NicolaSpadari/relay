@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake Slack on this Mac, with made-up people and channels, to try the real app without an account.
 
-    script/demo BINARY [--drive STEPS_FILE] [--signed-out] [-- ARGS...]
+    script/demo BINARY [--drive STEPS_FILE] [--signed-out] [--video FILE.mp4] [-- ARGS...]
 
 Runs in a temporary HOME, so the sign-in and the settings of the user are not involved. Without BINARY it only serves.
 The calls it gets are written to `target/demo.log`.
@@ -11,6 +11,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import struct
 import subprocess
@@ -31,9 +32,10 @@ PEOPLE = {
     # id: (handle, name, title, status emoji, status text, photo color)
     "U1": ("ada", "Ada Park", "Design lead", ":palm_tree:", "Back on Monday", (0x5B, 0x7C, 0xFA)),
     "U2": ("grace", "Grace Lind", "Engineer", "", "", (0xE0, 0x6C, 0x75)),
-    "U3": ("linus", "Linus Moreau", "Engineer", ":headphones:", "Focus time", (0x4F, 0xB0, 0x8A)),
+    "U3": ("linus", "Linus Moreau", "Engineer", ":orbit:", "Focus time", (0x4F, 0xB0, 0x8A)),
     "U4": ("margaret", "Margaret Osei", "Product", "", "", (0xD1, 0x9A, 0x4B)),
     "U5": ("ken", "Ken Tanaka", "Support", ":house_with_garden:", "Working from home", (0xA0, 0x7C, 0xD8)),
+    "U7": ("noor", "Noor Haddad", "Designer", "", "", (0x4B, 0x9F, 0xD1)),
     "U6": ("deploys", "Deploys", "", "", "", (0x44, 0x4A, 0x55)),
 }
 
@@ -47,14 +49,22 @@ CHANNELS = {
     "C6": ("random", False, "", ["U1", "U2", "U3", "U5"]),
     "C7": ("support", False, "Questions from customers", ["U1", "U5"]),
 }
-DMS = {"D1": "U1", "D2": "U2", "D3": "U3", "D4": "U4", "D5": "U5"}
+DMS = {"D1": "U1", "D2": "U2", "D3": "U3", "D4": "U4", "D5": "U5", "D6": "U7"}
 GROUPS = {"G1": ("mpdm-ada--grace--linus-1", ["U1", "U2", "U3"])}
 NOT_MINE = {"C8": ("books", "What are you reading?", 12), "C9": ("cycling", "Rides on Sunday", 31)}
 
+# Not even its messages are shown to people outside.
+SEALED = "C9"
+
 # channel: [(minutes ago, person, text, extra)]
 TALK = {
+    "C8": [
+        (2000, "U4", "Finished the one about lighthouses. Who wants it next?", {"reactions": [("raised_hands", ["U2"])]}),
+        (700, "U5", "Me! I will pick it up on Thursday", {}),
+    ],
     "C1": [
         (3000, "U4", "Welcome to the new week! The plan is pinned.", {}),
+        (2990, "U4", "Also: <#C8|books> has a new shelf", {}),
         (1510, "U5", "The support page is live: <https://example.com/help|Help center>", {}),
         (190, "U2", "Lunch at 12:30?", {"reactions": [("+1", ["U1", "U3", "U4"]), ("pizza", ["U5"])]}),
         (185, "U3", "_Yes!_ Same place", {}),
@@ -64,6 +74,9 @@ TALK = {
         (1690, "U1", "Sure, I have a first draft", {"files": ["F1"]}),
         (1688, "U1", "Three things are still open:\n• the title\n• the picture\n• what the button says", {}),
         (240, "U2", "The new icons are in the library :tada:", {"reactions": [("tada", ["U1", "U4"]), ("shipit", ["U3"])]}),
+        (232, "U4", "The walkthrough, and a recording of the review", {"files": ["F5"], "attachments": [{"color": "D0D0D0", "service_name": "Loom", "blocks": [
+            {"type": "video", "title": {"type": "plain_text", "text": "Checkout review"}, "title_url": "https://www.loom.com/share/demo", "video_url": "https://www.loom.com/embed/demo", "thumbnail_url": "BASE/pictures/F2.png", "alt_text": "Checkout review"}]}]}),
+        (230, "U6", "Today's chart", {"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "Today's chart"}}, {"type": "image", "image_url": "BASE/pictures/F3.png", "alt_text": "Chart"}]}),
     ],
     "C3": [
         (2900, "U3", "The cart now keeps its items across devices", {}),
@@ -84,18 +97,23 @@ TALK = {
         (1500, "U6", "", {"attachments": [{"color": "2BAC76", "title": "storefront v4.1.0", "title_link": "https://example.com/releases/4.1.0", "text": "12 changes, 3 authors"}]}),
         (20, "U6", "", {"attachments": [{"color": "ECB22E", "title": "storefront v4.2.0", "title_link": "https://example.com/releases/4.2.0", "text": "Waiting for approval"}]}),
     ],
-    "C5": [(4000, "U4", "Draft for next quarter", {}), (900, "U4", "Added the dates", {})],
-    "C6": [(700, "U5", "A heron landed on my balcony this morning", {"files": ["F3"]}), (640, "U2", "🦢", {})],
+    "C5": [(90000, "U4", "Draft for next quarter", {}), (80000, "U4", "Added the dates", {})],
+    "C6": [(700, "U5", "A heron landed on my balcony this morning", {"files": ["F3"]}), (640, "U2", "🦢", {}), (635, "U5", "It circled twice :orbit: and left", {"reactions": [("orbit", ["U2", "U3"])]})],
     "C7": [(300, "U5", "Two people asked for a dark theme", {})],
     "D1": [(5000, "U1", "Remember: water the plants", {})],
     "D2": [(100, "U2", "Do you have five minutes?", {}), (96, "U1", "Yes, call me", {}), (15, "U2", "Thanks for the review!", {})],
     "D3": [(1300, "U3", "The build is green again", {})],
     "D4": [(2000, "U1", "Slides are ready", {}), (1990, "U4", "Perfect", {})],
     "D5": [],
+    "D6": [(9000, "U7", "It was a pleasure to work with you all", {})],
     "G1": [(600, "U3", "Who takes the demo on Friday?", {}), (590, "U2", "I can", {})],
 }
 UNREAD = {"C3": 9, "C7": 300, "D2": 15}
-FILES = {"F1": ("empty-states.png", 960, 600), "F2": ("checkout.png", 1200, 720), "F3": ("balcony.png", 800, 600), "F4": ("notes.pdf", 0, 0)}
+FILES = {"F1": ("empty-states.png", 960, 600), "F2": ("checkout.png", 1200, 720), "F3": ("balcony.png", 800, 600), "F4": ("notes.pdf", 0, 0), "F5": ("walkthrough.mp4", 960, 540)}
+
+
+# A long conversation whose older part Slack's free plan hides.
+OLD = "C4"
 
 
 def stamp(minutes_ago, step=0):
@@ -117,6 +135,29 @@ def png(width, height, color):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
 
 
+def gif(size, count, color):
+    """A dot that goes round, on a transparent background. Every pixel is its own code, so nothing has to be compressed."""
+    out = bytearray(b"GIF89a" + struct.pack("<HHBBB", size, size, 0xF6, 0, 0))
+    out += bytes(3) + bytes(color) + bytes(3 * 126)
+    out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    for frame in range(count):
+        turn = 2 * math.pi * frame / count
+        x0, y0 = size * (0.5 + 0.3 * math.cos(turn)), size * (0.5 + 0.3 * math.sin(turn))
+        out += b"\x21\xf9\x04\x09" + struct.pack("<H", 10) + b"\x00\x00"
+        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, size, size, 0) + b"\x07"
+        codes = bytearray()
+        for at in range(size * size):
+            if at % 100 == 0:
+                codes.append(128)
+            codes.append(1 if (at % size - x0) ** 2 + (at // size - y0) ** 2 < (size * 0.18) ** 2 else 0)
+        codes.append(129)
+        for at in range(0, len(codes), 255):
+            block = codes[at:at + 255]
+            out += bytes([len(block)]) + block
+        out += b"\x00"
+    return bytes(out + b"\x3b")
+
+
 class Slack:
     """The state and the answers. `base` is where this server is reached."""
 
@@ -134,6 +175,8 @@ class Slack:
         self.joined = set(CHANNELS)
         self.read = {}
         self.uploads = {}
+        self.video = None
+        self.many = 0
         self.messages = {}
         for channel, talk in TALK.items():
             self.messages[channel] = []
@@ -142,6 +185,9 @@ class Slack:
                 parent = stamp(minutes)
                 for step, (ago, who, reply) in enumerate(extra.get("thread", []), 1):
                     self.put(channel, {**self.message(who, reply, stamp(ago, step), {}), "thread_ts": parent, "parent_user_id": user})
+            if channel == OLD:
+                for hours in range(200, 24 * 88, 9):
+                    self.put(channel, self.message(("U2", "U3", "U4")[hours % 3], f"Build {24 * 90 - hours} went out", stamp(hours * 60), {}))
             last = [m["ts"] for m in self.messages[channel] if "thread_ts" not in m or m["thread_ts"] == m["ts"]]
             before = [ts for ts in last if ts < stamp(UNREAD[channel])] if channel in UNREAD else last
             self.read[channel] = before[-1] if before else "0000000000.000000"
@@ -158,7 +204,7 @@ class Slack:
         handle, name, title, emoji, status, _ = PEOPLE[ident]
         photo = f"{self.base}/pictures/{ident}"
         return {
-            "id": ident, "team_id": "T1", "name": handle, "real_name": name, "deleted": False, "is_bot": ident == "U6",
+            "id": ident, "team_id": "T1", "name": handle, "real_name": name, "deleted": ident == "U7", "is_bot": ident == "U6",
             "tz_label": "Central European Time", "tz_offset": 3600,
             "profile": {"display_name": name, "real_name": name, "title": title, "status_emoji": emoji, "status_text": status,
                         "image_48": f"{photo}-72.png", "image_72": f"{photo}-72.png", "image_192": f"{photo}-192.png", "image_512": f"{photo}-192.png"},
@@ -170,7 +216,11 @@ class Slack:
         out = {"id": ident, "name": name, "title": name, "size": 48213, "user": "U2", "created": START - 7000, "mode": "hosted",
                "permalink": f"https://acme.slack.com/files/{ident}", "url_private": url, "url_private_download": url,
                "mimetype": "image/png" if width else "application/pdf", "pretty_type": "PNG" if width else "PDF"}
-        if width:
+        if ident == "F5":
+            film = f"{self.base}/video.mp4"
+            out |= {"mimetype": "video/mp4", "pretty_type": "MPEG 4 Video", "url_private": film, "url_private_download": film, "mp4": film,
+                    "thumb_video": url, "thumb_video_w": width, "thumb_video_h": height}
+        elif width:
             out |= {"original_w": width, "original_h": height}
             for size in (360, 480, 720, 1024):
                 scale = min(1, size / max(width, height))
@@ -180,11 +230,14 @@ class Slack:
     def message(self, user, text, ts, extra):
         out = {"type": "message", "user": user, "text": text, "ts": ts, "team": "T1"}
         if user == "U6":
-            out |= {"bot_id": "B1", "username": "Deploys", "subtype": "bot_message"}
+            out |= {"bot_id": "B1", "username": "Deploys", "subtype": "bot_message", "icons": {"emoji": ":package:"}}
+            del out["user"]
         if "files" in extra:
             out["files"] = [self.file(f) for f in extra["files"]]
         if "attachments" in extra:
-            out["attachments"] = extra["attachments"]
+            out["attachments"] = json.loads(json.dumps(extra["attachments"]).replace("BASE", self.base))
+        if "blocks" in extra:
+            out["blocks"] = json.loads(json.dumps(extra["blocks"]).replace("BASE", self.base))
         if "reactions" in extra:
             out["reactions"] = [{"name": n, "users": list(u), "count": len(u)} for n, u in extra["reactions"]]
         return out
@@ -269,7 +322,7 @@ class Slack:
         return {"team": {"id": "T1", "name": "Acme", "domain": "acme", "icon": {"image_default": False, "image_68": f"{self.base}/pictures/T1-88.png", "image_88": f"{self.base}/pictures/T1-88.png"}}}
 
     def do_emoji_list(self, p):
-        return {"emoji": {"shipit": f"{self.base}/pictures/shipit-64.png", "ship": "alias:shipit"}}
+        return {"emoji": {"shipit": f"{self.base}/pictures/shipit-64.png", "ship": "alias:shipit", "orbit": f"{self.base}/pictures/orbit.gif", **{f"orbit-{n:03}": f"{self.base}/pictures/{n}/orbit.gif" for n in range(self.many)}}}
 
     def do_dnd_info(self, p):
         return {"dnd_enabled": False, "snooze_enabled": False}
@@ -281,11 +334,11 @@ class Slack:
         return {}
 
     def do_client_counts(self, p):
-        return {"channels": self.counts(c for c in self.joined if c in self.messages), "mpims": self.counts(GROUPS), "ims": self.counts(DMS), "threads": {"has_unreads": True, "mention_count": 0}}
+        return {"channels": self.counts(c for c in self.joined if c in self.messages), "mpims": self.counts(GROUPS), "ims": self.counts(DMS), "threads": {"has_unreads": True, "mention_count": 0}, "activity_v2": {"at_user": 1, "thread_v2": 1, "message_reaction": 1, "dm": 1}}
 
     def do_client_channels(self, p):
         return {
-            "channels": {"channels": [], "is_open": ["D1", "D2", "D3", "D4", "G1"], "ims": [], "mpims": [self.channel(g) for g in GROUPS]},
+            "channels": {"channels": [], "is_open": ["D1", "D2", "D3", "D4", "D6", "G1"], "ims": [], "mpims": [self.channel(g) for g in GROUPS]},
             "sections": {"channel_sections": [
                 {"channel_section_id": "L1", "type": "stars", "name": "", "emoji": "", "channel_ids": self.stars},
                 {"channel_section_id": "L2", "type": "standard", "name": "Shop", "emoji": "shopping_trolley", "channel_ids": ["C4", "C2"]},
@@ -295,8 +348,15 @@ class Slack:
             ]},
         }
 
+    def do_users_prefs_set(self, p):
+        if p["name"] != "preferred_skin_tone":
+            return {"ok": False, "error": "invalid_name"}
+        self.tone = p["value"]
+        return {}
+
     def do_users_prefs_get(self, p):
-        return {"prefs": {"muted_channels": "", "all_notifications_prefs": json.dumps({"channels": {c: {"muted": True} for c in sorted(self.muted)}, "global": {}})}}
+        used = {"+1": 670, "tada": 134, "rocket": 76, "heart": 60, "orbit": 12, "shipit": 6}
+        return {"prefs": {"preferred_skin_tone": getattr(self, "tone", ""), "sidebar_behavior": "hide_inactive_channels", "emoji_use": json.dumps(used), "user_customized_quick_reactions_has_customized": True, "user_customized_quick_reactions_use_frequently_used_emoji": False, "user_customized_quick_reactions_emoji_1": "white_check_mark", "user_customized_quick_reactions_emoji_2": "+1", "user_customized_quick_reactions_emoji_3": "shipit", "muted_channels": "", "all_notifications_prefs": json.dumps({"channels": {c: {"muted": True} for c in sorted(self.muted)}, "global": {}})}}
 
     def do_users_prefs_setNotifications(self, p):
         if p["name"] != "muted":
@@ -304,7 +364,26 @@ class Slack:
         (self.muted.add if p["value"] == "true" else self.muted.discard)(p["channel_id"])
         return {}
 
+    def do_activity_feed(self, p):
+        items = []
+        for channel, messages in self.messages.items():
+            for m in messages:
+                if f"<@{ME}>" in m["text"]:
+                    items.append({"is_unread": True, "feed_ts": m["ts"], "key": m["ts"], "item": {"type": "at_user", "message": {"channel": channel, "ts": m["ts"]}}})
+                if m.get("user") == ME and m.get("reactions"):
+                    seen = {"channel": channel, "ts": m["ts"]}
+                    items.append({"is_unread": False, "feed_ts": m["ts"], "key": m["ts"] + "r", "item": {"type": "message_reaction", "message": seen, "reaction": {"name": m["reactions"][0]["name"], "user": "U2"}}})
+                if m.get("thread_ts", m["ts"]) != m["ts"] and m.get("user") != ME:
+                    entry = {"channel_id": channel, "thread_ts": m["thread_ts"], "latest_ts": m["ts"], "unread_msg_count": 1}
+                    items.append({"is_unread": True, "feed_ts": m["ts"], "key": m["ts"] + "t", "item": {"type": "thread_v2", "bundle_info": {"payload": {"thread_entry": entry}}}})
+        return {"items": sorted(items, key=lambda x: x["feed_ts"], reverse=True)}
+
+    def do_subscriptions_thread_mark(self, p):
+        return {}
+
     def do_conversations_history(self, p):
+        if p["channel"] == SEALED and p["channel"] not in self.joined:
+            return {"ok": False, "error": "not_in_channel"}
         if p["channel"] not in self.messages:
             return {"ok": False, "error": "channel_not_found"}
         inclusive = p.get("inclusive") == "true"
@@ -312,7 +391,7 @@ class Slack:
         fits = lambda ts: oldest < ts < latest or inclusive and ts in (oldest, latest)
         found = [m for m in self.top(p["channel"]) if fits(float(m["ts"]))][::-1]
         limit = int(p.get("limit", 100))
-        return {"messages": found[:limit], "has_more": len(found) > limit}
+        return {"messages": found[:limit], "has_more": len(found) > limit, "is_limited": p["channel"] == OLD}
 
     def do_conversations_replies(self, p):
         channel, ts = p["channel"], p["ts"]
@@ -634,7 +713,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/live" and "websocket" in self.headers.get("Upgrade", "").lower():
             return self.live()
+        if path == "/video.mp4" and self.slack.video:
+            return self.film(Path(self.slack.video).read_bytes())
         if path.startswith("/pictures/"):
+            if path.endswith("/orbit.gif"):
+                return self.reply(gif(64, 12, (0x8B, 0x8C, 0xFF)), "image/gif")
             name = path.rsplit("/", 1)[1].removesuffix(".png")
             ident = name.split("-")[0]
             if ident in FILES:
@@ -643,6 +726,19 @@ class Handler(BaseHTTPRequestHandler):
             size = int(name.split("-")[1]) if "-" in name else 72
             return self.reply(self.slack.picture(name, size, size, PEOPLE[ident][5] if ident in PEOPLE else (0x6C, 0x6F, 0x7E)), "image/png")
         self.reply(b"", "text/plain", 404)
+
+    def film(self, data):
+        """Any part of a file, the way players ask for it."""
+        first, _, last = self.headers.get("Range", "bytes=0-").removeprefix("bytes=").partition("-")
+        first, last = int(first), min(int(last or len(data) - 1), len(data) - 1)
+        self.note(f"video {first}-{last}")
+        self.send_response(206)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
+        self.send_header("Content-Length", str(last - first + 1))
+        self.end_headers()
+        self.wfile.write(data[first:last + 1])
 
     def live(self):
         key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -691,11 +787,15 @@ def main():
     parser.add_argument("binary", nargs="?")
     parser.add_argument("--drive", help="steps for the app to run, see src/drive.blood")
     parser.add_argument("--signed-out", action="store_true")
+    parser.add_argument("--emoji", type=int, default=0, help="how many more moving emoji the workspace has")
+    parser.add_argument("--video", help="played as the video in #design")
     parser.add_argument("args", nargs="*", help="passed on to the app")
     options = parser.parse_args()
     LOG.parent.mkdir(exist_ok=True)
     with LOG.open("w") as log, tempfile.TemporaryDirectory(prefix="relay-demo-") as home:
         _, slack = serve(log)
+        slack.video = options.video
+        slack.many = options.emoji
         if not options.binary:
             print(slack.base, flush=True)
             try:

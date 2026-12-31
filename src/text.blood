@@ -120,8 +120,12 @@ pub fn emoji_for(name: view str) -> str {
     let tone: u32 = if cut + 13 == name.len() { (name.byte(cut + 12)).to_u32() } else { 0 }
     if lookup_emoji(base) is .Some(e) {
         if e.tones && tone >= 50 && tone <= 54 {
-            let out = strip_variation(e.ch)
+            // On the person, who comes first; what follows says what they do.
+            let one: u64 = if e.ch.byte(0) >= 0xF0 { 4 } else { 3 }
+            let out = e.ch[0..one].clone()
             out.push_scalar(0x1F3FB + tone - 50)
+            let rest = e.ch[one..e.ch.len()]
+            out.push(if rest.starts_with("\u{fe0f}") { rest[3..rest.len()] } else { rest })
             return out
         }
         return e.ch
@@ -129,9 +133,40 @@ pub fn emoji_for(name: view str) -> str {
     ":$base:"
 }
 
-fn strip_variation(s: view str) -> str {
-    if s.ends_with("\u{fe0f}") { s[0..s.len() - 3].clone() } else { s.to_owned() }
+/// `+1` for `+1::skin-tone-3`.
+pub fn plain_name(name: view str) -> str { name[0..name.find("::") ?? name.len()].clone() }
+
+/// `name` in the tone of my choice, 2 to 6; 0 is the yellow one.
+pub fn toned(name: str, tone: u32) -> str {
+    if tone < 2 || tone > 6 || name.contains("::") { return name.clone() }
+    if lookup_emoji(name) is .Some(e) { if e.tones { return "$name::skin-tone-$tone" } }
+    name.clone()
 }
+
+/// The same for every `:name:` of a message, except in code.
+pub fn tone_text(text: str, tone: u32) -> str {
+    if tone < 2 { return text.clone() }
+    let b: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    let code = false
+    while at < b.len() {
+        if b[at] == '`' { code = !code }
+        let len = if b[at] == ':' && !code { shortcode_len(b, at + 1) } else { 0 }
+        let end = at + len + 2
+        if len > 0 && !text.matches_at(end, ":skin-tone-") {
+            let name = text[at + 1..end - 1].clone()
+            if toned(name, tone) != name { out.push(":${toned(name, tone)}:"); at = end; continue }
+        }
+        let next = b.find_byte(at + 1, b.len(), ':')
+        let tick = b.find_byte(at + 1, b.len(), '`')
+        if tick < next { next = tick }
+        out.push(text[at..next])
+        at = next
+    }
+    out
+}
+
 
 pub struct EmojiRow { name: str, ch: str, category: u8, order: u64, tones: bool }
 
@@ -148,10 +183,15 @@ pub fn emoji_line(at: u64) -> (EmojiRow, u64) {
         ch: EMOJI[t1 + 1..t2].clone()
         category: b[t2 + 1] - '0'
         order: std.text.parse_u64(EMOJI[t3 + 1..end - 2]) ?? 0
-        // Joined sequences cannot take a tone by appending it.
-        tones: b[end - 1] == '1' && !EMOJI[t1 + 1..t2].contains("\u{200d}")
+        // Two people can have a tone each, which is not offered.
+        tones: b[end - 1] == '1' && !is_pair(EMOJI[t1 + 1..t2])
     }
     (row, end + 1)
+}
+
+fn is_pair(ch: str) -> bool {
+    let after = ch[(ch.find("\u{200d}") ?? return false)..ch.len()]
+    after.contains("\u{1f468}") || after.contains("\u{1f469}") || after.contains("\u{1f9d1}")
 }
 
 pub fn lookup_emoji(asked: view str) -> Option<EmojiRow> {
@@ -498,7 +538,7 @@ fn rich_inline(e: std.json.Value, d: Dir) -> str {
     let kind = jstr(e, "type")
     let text = if kind == "text" { jstr(e, "text") }
         else if kind == "link" { link(first_of(jstr(e, "text"), jstr(e, "url"), ""), jstr(e, "url")) }
-        else if kind == "emoji" { emoji_for(jstr(e, "name")) }
+        else if kind == "emoji" { emoji_for(if jnum(e, "skin_tone") > 1 { "${jstr(e, "name")}::skin-tone-${jnum(e, "skin_tone")}" } else { jstr(e, "name") }) }
         else if kind == "user" { expand_entities("<@${jstr(e, "user_id")}>", d) }
         else if kind == "channel" { expand_entities("<#${jstr(e, "channel_id")}>", d) }
         else if kind == "usergroup" { expand_entities("<!subteam^${jstr(e, "usergroup_id")}>", d) }

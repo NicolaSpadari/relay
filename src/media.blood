@@ -3,7 +3,14 @@ namespace relay
 
 const MAX_IMAGE_BYTES: u64 = 25_000_000
 
-pub struct Picture { w: u32, h: u32, rgba: Vec<u8> }
+/// Straight RGBA. Moving pictures have more than one frame; `ends` says when each is over, in ms from the start.
+pub struct Picture { w: u32, h: u32, frames: Vec<Vec<u8>>, ends: Vec<u64> = [] }
+
+/// A moving picture that needs more memory than this stands still.
+const MAX_MOVING: u64 = 4_000_000
+
+/// At most 20 frames a second.
+pub const FRAME_MS: u64 = 50
 
 @overflow(wrap)
 fn hash_hex(s: str) -> str {
@@ -15,6 +22,27 @@ fn hash_hex(s: str) -> str {
 
 /// Downloads and downsizes a picture so its longer side is at most `max_px`.
 pub fn Hub.fetch_picture(h: Hub, url: str, max_px: u32) -> Option<Picture> needs { Wire, std.sys.Fs } {
+    let plain = url.replace(GRAY, "")
+    let p = h.fetch_plain(plain, max_px)?
+    if plain != url { for f in mut p.frames { fade(mut f) } }
+    .Some(p)
+}
+
+/// At the end of an address: the same picture without its colors.
+pub const GRAY: str = "#gray"
+
+fn fade(mut rgba: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < rgba.len() {
+        let y = ((rgba[i].to_u32() * 77 + rgba[i + 1].to_u32() * 150 + rgba[i + 2].to_u32() * 29) >> 8).to_u8()
+        rgba[i] = y
+        rgba[i + 1] = y
+        rgba[i + 2] = y
+        i += 4
+    }
+}
+
+fn Hub.fetch_plain(h: Hub, url: str, max_px: u32) -> Option<Picture> needs { Wire, std.sys.Fs } {
     // Photos and emoji are public and small, so keep them on disk. Shared files stay in memory.
     let private = url.starts_with("https://files.slack.com/")
     let path = "${h.cache}/${hash_hex(url)}"
@@ -39,7 +67,35 @@ fn download(url: str) -> Option<Vec<u8>> needs { Wire } {
 }
 
 fn decode_picture(bytes: [u8], max_px: u32) -> Option<Picture> {
-    let img = image.decode(bytes, image.Caps.default()) ?? return .None
+    if bytes.len() > 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
+        let moving = try { decode_moving(bytes, max_px)? } catch { _ => .None }
+        if moving is .Some(_) { return moving }
+    }
+    let img = shrink(image.decode(bytes, image.Caps.default()) ?? return .None, max_px) ?? return .None
+    .Some(Picture { w: img.w, h: img.h, frames: [img.pixels] })
+}
+
+/// Nothing for a GIF with one frame, or with too many.
+fn decode_moving(bytes: [u8], max_px: u32) -> Option<Picture> fails { image.Error } {
+    let r = image.gif_open(bytes, image.Caps.default())?
+    let out = Picture { w: 0, h: 0, frames: [] }
+    let size: u64 = 0
+    let end: u64 = 0
+    while image.gif_next(bytes, mut r)? is .Some(f) {
+        let img = shrink(r.frame().to_owned(), max_px) ?? return .None
+        out.w = img.w
+        out.h = img.h
+        size += img.pixels.len()
+        if size > MAX_MOVING { return .None }
+        // Like browsers, which take a missing delay for a tenth of a second.
+        end += if f.delay_ms < 20 { 100 } else { std.num.max(f.delay_ms.to_u64(), FRAME_MS) }
+        out.frames.push(img.pixels)
+        out.ends.push(end)
+    }
+    if out.frames.len() > 1 { .Some(out) } else { .None }
+}
+
+fn shrink(move img: image.Image, max_px: u32) -> Option<image.Image> {
     let long = std.num.max(img.w, img.h)
     if long == 0 { return .None }
     if long > max_px {
@@ -47,7 +103,7 @@ fn decode_picture(bytes: [u8], max_px: u32) -> Option<Picture> {
         let hh = std.num.max(img.h.to_u64() * max_px.to_u64() / long.to_u64(), 1).to_u32()
         img = image.resample(img, w, hh, .Bilinear) ?? return .None
     }
-    .Some(Picture { w: img.w, h: img.h, rgba: img.pixels })
+    .Some(img)
 }
 
 /// File names come from other people, so they must not be able to leave the folder.

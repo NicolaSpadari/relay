@@ -28,7 +28,12 @@ pub enum Popup {
     NewMessage
     NewChannel
     Topic
+    /// What is pinned to the top of the conversation.
+    Links
+    /// Goes to a day, counted from 1970; starts at the one that was clicked.
+    Days(i64)
     Shortcuts
+    Settings(Page)
     ConfirmDelete { ts: str }
     ConfirmLeave { id: str }
     Viewer { file: FileInfo }
@@ -72,12 +77,106 @@ pub struct Feed {
     stick: bool = true
 }
 
+@derive(Copy, Eq)
+pub struct Caret { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, lit: u64 = 0, dark: bool = true }
+
 pub struct Pic {
     image: ui.ImageId = ui.ImageId.none()
     bytes: u64 = 0
     seen: u64 = 0
     asked: bool = false
     failed: bool = false
+    /// How often it failed, and when to ask again.
+    fails: u32 = 0
+    again: i64 = 0
+    /// Its own size, which previews do not always tell.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// The pixels of every frame of a moving picture, when each is over, and which one `image` has now.
+    /// The window only holds 1024 images, so all the frames share one.
+    frames: Vec<Vec<u8>> = []
+    ends: Vec<u64> = []
+    at: u64 = 0
+}
+
+/// The frame on screen `ms` after the start; moving pictures go round.
+pub fn frame_at(ends: Vec<u64>, ms: u64) -> u64 {
+    if ends.len() < 2 { return 0 }
+    let at = ms % ends[ends.len() - 1]
+    ends.find_index({ e => at < e }) ?? 0
+}
+
+/// The time moving pictures are drawn for. Counts up only while some are on screen. Returns whether they look different
+/// now, and in how many ms they will again, 0 for never.
+pub fn App.animate(mut a: App, now_ms: u64) -> (bool, u64) {
+    // Next to the window in use, half as often is enough.
+    let step = if a.focused { FRAME_MS } else { FRAME_MS * 2 }
+    let now = now_ms - now_ms % step
+    let (changed, next) = (false, 0u64)
+    if a.prefs.animate_emoji {
+        for p in a.pics.values_view() {
+            // Only what the last frame asked for.
+            if p.frames.len() < 2 || p.seen != a.frame { continue }
+            let at = frame_at(p.ends, now)
+            if at != frame_at(p.ends, a.moving_ms) { changed = true }
+            let left = p.ends[at] - now % p.ends[p.ends.len() - 1]
+            // On the next step of the clock, or the wake would find the same frame.
+            let wait = (left + step - 1) / step * step - now_ms % step
+            if next == 0 || wait < next { next = wait }
+        }
+    }
+    // Nothing else would wake the window to ask again.
+    for p in a.pics.values_view() { if p.failed && p.seen == a.frame { soon(mut next, std.num.max(p.again - a.now, 1).to_u64() * 1000) } }
+    a.moving = changed
+    if changed { a.moving_ms = now; changed = false }
+    a.ms = now_ms
+    if a.is_far() != a.jump_on { a.jump_on = !a.jump_on; a.jump_since = now_ms; changed = true }
+    if now_ms - a.jump_since < JUMP_FADE_MS + 32 && a.jump_since > 0 { changed = true; soon(mut next, 16) }
+    if a.peek != "" {
+        if a.peek_gone > 0 {
+            let gone = now_ms - a.peek_gone
+            if !a.peek_open || gone >= 200 { changed = changed || a.peek_open; a.peek = ""; a.peek_open = false } else { soon(mut next, 200 - gone) }
+        } else if !a.peek_open && a.peek_since > 0 {
+            let there = now_ms - a.peek_since
+            if there >= 350 { a.peek_open = true; changed = true } else { soon(mut next, 350 - there) }
+        }
+    }
+    (changed, next)
+}
+
+fn soon(mut next: u64, ms: u64) { if next == 0 || ms < next { next = ms } }
+
+const JUMP_FADE_MS: u64 = 180
+
+fn smooth(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// How much of the button to the latest messages is seen.
+fn App.jump_glow(a: App) -> f32 {
+    if a.jump_since == 0 { return 0.0 }
+    let k = smooth(std.num.min((a.ms - std.num.min(a.jump_since, a.ms)).to_f32() / JUMP_FADE_MS.to_f32(), 1.0))
+    if a.jump_on { k } else { 1.0 - k }
+}
+
+/// At least ten messages below what is on screen.
+pub fn App.is_far(a: App) -> bool {
+    let i = a.find(a.active) ?? return false
+    if a.chans[i].has_newer { return true }
+    if a.feed.stick { return false }
+    let n: u64 = 0
+    for r in a.feed.list.shown().end..a.feed.rows.len() { if a.feed.rows[r].kind is .Message { n += 1 } }
+    n >= 10
+}
+
+/// `id` is the person whose name is under the pointer now, or "".
+pub fn App.look_at(mut a: App, id: str, x: f32, y: f32) {
+    if id == "" { if a.peek != "" && a.peek_gone == 0 { a.peek_gone = std.num.max(a.ms, 1) }; return }
+    a.peek_gone = 0
+    if id == a.peek { return }
+    a.peek = id.clone()
+    a.peek_since = std.num.max(a.ms, 1)
+    a.peek_open = false
+    a.peek_x = x
+    a.peek_y = y
 }
 
 /// Work for the Mac.
@@ -87,6 +186,7 @@ pub enum Fx {
     Copy(str)
     Paste(Pane)
     Notify { id: str, title: str, body: str }
+    About
     /// Clears notifications whose conversation has been read.
     Dismiss(Vec<str>)
     Badge(str)
@@ -117,6 +217,9 @@ pub enum Msg {
     Menu(MenuItem)
     Scroll { thread: bool, dy: f32 }
     Latest
+    Day(i64)
+    /// The month before or after in the calendar.
+    Month(bool)
     Thread(str)
     CloseRight
     Details(Tab)
@@ -132,7 +235,13 @@ pub enum Msg {
     Huddle(str)
     Star(str)
     Section(str)
+    /// Shows or hides the quiet conversations of a section.
+    More(str)
+    EmojiTab(bool)
     ToggleSide
+    Set(Setting)
+    TestNotification
+    About
     SignIn
     SignOut
     Switch(str)
@@ -141,6 +250,7 @@ pub enum Msg {
     Mark { pane: Pane, text: str }
     Place { pane: Pane, at: u64, select: bool }
     PlaceWord { pane: Pane, at: u64 }
+    PlaceDone
     FocusBox(Pane)
     Submit(Pane)
     Suggest { pane: Pane, ix: u64 }
@@ -164,6 +274,8 @@ pub enum Msg {
     ToastClick
     OpenUrl(str)
     JoinChannel(str)
+    /// Shows a channel I am not in.
+    Preview(ChannelInfo)
     /// A menu at the pointer.
     PopAt { popup: Popup, x: f32, y: f32 }
     /// Moves a long list; `most` is how far it can go.
@@ -189,6 +301,9 @@ pub struct App {
     chans: Vec<Conversation> = []
     custom: Map<str, str> = Map.new()
     prefs: Prefs = Prefs {}
+    version: str = "dev"
+    /// The Mac itself is dark now.
+    mac_dark: bool = true
     online: bool = false
     focused: bool = false
     w: f32 = 1240.0
@@ -199,6 +314,10 @@ pub struct App {
     screen: Screen = .Channel
     sections: Vec<Section> = []
     muted: Vec<str> = []
+    settings: Settings = Settings {}
+    news: News = News {}
+    /// Slack has told when every conversation was last active.
+    counted: bool = false
     /// Who is writing, by conversation: the person and when to stop showing it.
     typing: Map<str, (str, i64)> = Map.new()
     /// When I last told the others that I am writing.
@@ -219,6 +338,27 @@ pub struct App {
     /// Lay every row out again; the old ones only say what was on screen.
     relay: bool = true
     loading_older: bool = false
+    loading_newer: bool = false
+    /// A clock in ms, for what moves.
+    ms: u64 = 0
+    /// When the caret was last put somewhere: it does not blink right after.
+    lit: u64 = 0
+    /// What the Mac was told about the caret: place, width, `lit`, dark.
+    caret_now: Caret = Caret {}
+    /// The button that goes back to the latest messages, and since when it is there or gone.
+    jump_on: bool = false
+    jump_since: u64 = 0
+    /// The person under the pointer: since when (0 after a click, which closes the card), since when no longer (0 while there), and whether the card is open.
+    peek: str = ""
+    peek_since: u64 = 0
+    peek_gone: u64 = 0
+    peek_open: bool = false
+    peek_x: f32 = 0.0
+    peek_y: f32 = 0.0
+    /// A day of the month in the calendar.
+    month: i64 = 0
+    /// The box where a press started a selection.
+    box_drag: Option<Pane> = .None
     /// Messages after this Slack time are drawn under a "New" line; 0 for none.
     new_since: f64 = 0.0
     /// Marked unread by hand; do not mark it read again until I leave.
@@ -244,6 +384,10 @@ pub struct App {
     pick: u64 = 0
     picked: Vec<str> = []
     emoji_items: Vec<str> = []
+    /// The picker shows the emoji of the workspace.
+    emoji_own: bool = false
+    /// How many there are in the two tabs.
+    emoji_found: [u64; 2] = [0, 0]
 
     selection: Selection = Selection {}
     /// Where menus open.
@@ -253,7 +397,11 @@ pub struct App {
     lists: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     dragging: bool = false
     denied: bool = false
+    allowed: bool = false
     notified: Map<str, Vec<str>> = Map.new()
+
+    /// The video over the window.
+    playing: str = ""
 
     toast: str = ""
     toast_error: bool = false
@@ -261,6 +409,14 @@ pub struct App {
     toast_until: i64 = 0
 
     pics: Map<str, Pic> = Map.new()
+    /// Pixels per point of the display the window is on.
+    scale: f32 = 0.0
+    /// The pictures are of another display and have to be made again.
+    rescaled: bool = false
+    /// The time of the frames of moving pictures on screen.
+    moving_ms: u64 = 0
+    /// Some of them are at another frame now.
+    moving: bool = false
     frame: u64 = 0
     fonts: Fonts = Fonts {}
     snoozed_until: i64 = 0
@@ -281,6 +437,8 @@ pub const SIDE_LIST: u8 = 3
 pub const EMOJI_COLS: u64 = 9
 /// The sidebar with the gap around it.
 pub const SIDEBAR_W: f32 = 252.0
+/// Just enough for the three buttons of the window, which are on it.
+const RAIL_W: f32 = 90.0
 /// Header of every pane, its line included; as tall as the strip with the window's buttons.
 pub const HEAD_H: f32 = 52.0
 pub const RIGHT_W: f32 = 380.0
@@ -333,8 +491,10 @@ pub fn Conversation.huddle(c: Conversation) -> Option<Huddle> {
     .None
 }
 
+fn App.side_w(a: App) -> f32 { if a.prefs.side_hidden { RAIL_W } else { SIDEBAR_W } }
+
 pub fn App.stage_w(a: App) -> f32 {
-    a.w - (if a.prefs.side_hidden { 0.0 } else { SIDEBAR_W }) - (if a.right is .None { 0.0 } else { RIGHT_W })
+    a.w - a.side_w() - (if a.right is .None { 0.0 } else { RIGHT_W })
 }
 
 pub fn App.message(a: App, ts: str) -> Option<Message> {
@@ -350,8 +510,31 @@ pub fn App.permalink(a: App, id: str, ts: str, thread: str) -> str {
     if thread != "" && thread != ts { "$base?thread_ts=$thread&cid=$id" } else { base }
 }
 
-/// A group of the sidebar; `items` are indexes into `chans`.
-pub struct SideGroup { id: str, name: str, emoji: str, kind: SectionKind, items: Vec<u64> }
+/// A group of the sidebar; `items` and `quiet` are indexes into `chans`. The quiet ones are out of the way.
+pub struct SideGroup { id: str, name: str, emoji: str, kind: SectionKind, items: Vec<u64>, quiet: Vec<u64> }
+
+const MONTH: f64 = 2_592_000.0
+
+/// The other person of a DM has left the company.
+/// Someone else's channel, which I only look at.
+pub fn App.is_preview(a: App, id: str) -> bool { if a.find(id) is .Some(i) { a.chans[i].preview } else { false } }
+
+pub fn App.is_gone(a: App, c: Conversation) -> bool {
+    if a.users.get_view_str(c.peer(a.me)) is .Some(u) { u.deleted } else { false }
+}
+
+/// Follows the choice made in Slack about which conversations the sidebar leaves out.
+fn App.is_quiet(a: App, c: Conversation, kind: SectionKind) -> bool {
+    if c.id == a.active || c.mentions > 0 { return false }
+    if c.unread > 0 && !a.is_muted(c.id) { return false }
+    if a.is_gone(c) { return true }
+    match a.hides() {
+        "hide_inactive_channels" => a.counted && c.last_activity < a.now.to_f64() - MONTH && !a.prefs.drafts.contains_str(c.id)
+        "hide_read_channels" | "show_mentions_only" => true
+        "hide_read_channels_unless_starred" => !(kind is .Stars)
+        _ => false
+    }
+}
 
 /// The sidebar as it is arranged in Slack, top to bottom. Without sections yet, channels and then DMs.
 pub fn App.groups(a: App) -> Vec<SideGroup> {
@@ -364,13 +547,14 @@ pub fn App.groups(a: App) -> Vec<SideGroup> {
     let out: Vec<SideGroup> = []
     for s in sections {
         let items: Vec<u64> = []
+        let quiet: Vec<u64> = []
         for i in 0..a.chans.len() {
             let c = a.chans[i]
             if !c.open && c.unread == 0 && c.id != a.active { continue }
             let rest = s.kind == .Channels && !c.kind.is_dm() || s.kind == .Dms && c.kind.is_dm()
-            if s.ids.contains(c.id) || (rest && !placed.contains(c.id)) { items.push(i) }
+            if s.ids.contains(c.id) || (rest && !placed.contains(c.id)) { if a.is_quiet(c, s.kind) { quiet.push(i) } else { items.push(i) } }
         }
-        if items.len() > 0 || s.kind == .Channels || s.kind == .Dms { out.push(SideGroup { id: s.id.clone(), name: s.name.clone(), emoji: s.emoji.clone(), kind: s.kind, items }) }
+        if items.len() + quiet.len() > 0 || s.kind == .Channels || s.kind == .Dms { out.push(SideGroup { id: s.id.clone(), name: s.name.clone(), emoji: s.emoji.clone(), kind: s.kind, items, quiet }) }
     }
     out
 }
@@ -439,7 +623,7 @@ pub fn App.snapshot(a: App) -> Snapshot {
         channels: [SavedChannel {
             id: c.id.clone(), name: c.name.clone(), kind: c.kind, topic: c.topic.clone(), members: c.members.clone()
             last_activity: c.last_activity, last_read: c.last_read.clone(), open: c.open
-        } for c in a.chans]
+        } for c in a.chans if !c.preview]
         sections: a.sections.clone(), muted: a.muted.clone()
     }
 }
@@ -455,6 +639,7 @@ pub fn App.is_news(a: App, u: Update) -> bool {
         .Offline => a.online
         .ChannelLoaded { id, .. } => id == a.active
         .Typing { id, .. } => id == a.active
+        .News(n) => a.news != n
         _ => true
     }
 }
@@ -476,7 +661,8 @@ pub fn App.apply(mut a: App, move u: Update) {
             }
         }
         .Sections(list) => a.sections = list
-        .Muted(ids) => a.muted = ids
+        .Settings(s) => { a.muted = s.muted.clone(); a.settings = s }
+        .News(n) => a.news = n
         .Starred { id, on } => a.set_star(id, on)
         .Typing { id, user } => { if user != a.me { a.typing.insert(id, (user, a.now + 5)) } }
         .Notice { id, ts, parent, title, body } => {
@@ -509,7 +695,9 @@ pub fn App.apply(mut a: App, move u: Update) {
             if a.users.index_of_str_opt(user) is .Some(i) { a.users.with_value_mut(i) { mut u => u.online = online } }
         }
         .ChannelAdded(c) => {
-            if a.find(c.id) is .None { a.chans.push(c); a.sort_chans() }
+            // In now: no longer a preview.
+            if a.find(c.id) is .Some(i) { if a.chans[i].preview { let _ = a.chans.try_remove(i) } }
+            if a.find(c.id) is .None { a.chans.push(c); a.sort_chans(); a.dirty = true }
         }
         .ChannelRemoved { id } => {
             a.chans.retain { c => c.id != id }
@@ -545,6 +733,25 @@ pub fn App.apply(mut a: App, move u: Update) {
             if id == a.active { a.feed.rows.clear() }
             a.dirty = true
         }
+        .NewerLoaded { id, messages, has_newer } => {
+            a.loading_newer = false
+            let i = a.find(id) ?? return
+            if !a.chans[i].has_newer { return }
+            a.chans[i].has_newer = has_newer
+            for m in move messages { let _ = upsert(mut a.chans[i].messages, m) }
+            // What is being read stays where it is.
+            if id == a.active { a.feed.stick = false }
+            a.dirty = true
+        }
+        .JumpTo { id, ts } => { if id == a.active { a.jump_to = ts; a.feed.stick = false; a.dirty = true } }
+        .Found { channel, ts, thread } => {
+            let id = channel.id.clone()
+            if a.find(id) is .None { a.chans.push(Conversation { open: false, preview: true, ..channel }); a.sort_chans() }
+            if ts == "" { a.select(id) } else { a.jump(id, ts, thread) }
+        }
+        .Elsewhere(url) => a.fx.push(.Open(url))
+        .Sealed(id) => { if a.find(id) is .Some(i) { a.chans[i].sealed = true; a.chans[i].loaded = true; a.dirty = true } }
+        .Limited(id) => { if a.find(id) is .Some(i) { a.chans[i].limited = true } }
         .ThreadLoaded { id, parent, parent_id, replies } => {
             if id != a.active || a.right != .Thread(parent_id.clone()) { return }
             let old = std.mem.take(mut a.replies)
@@ -558,6 +765,7 @@ pub fn App.apply(mut a: App, move u: Update) {
             if a.find(id) is .Some(i) {
                 for m in mut a.chans[i].messages { if m.id == parent_id && m.reply_count < count { m.reply_count = count } }
             }
+            a.mark_thread()
             a.dirty = true
         }
         .Received { id, message } => a.receive(id, message)
@@ -610,7 +818,8 @@ pub fn App.apply(mut a: App, move u: Update) {
             a.members.insert(id, users)
         }
         .Channels(list) => { a.browse = list; a.loading = false }
-        .CustomEmoji(map) => { a.custom = map; a.dirty = true }
+        // Rows laid out before have the names as plain text.
+        .CustomEmoji(map) => { a.custom = map; a.relay = true; a.dirty = true }
         .Downloaded(path) => {
             a.say("Saved ${path[std.num.min((path.rfind("/") ?? 0) + 1, path.len())..path.len()]} to Downloads", false)
             a.toast_file = path
@@ -644,6 +853,7 @@ fn App.apply_sync(mut a: App, move me: str, move users: Map<str, User>, move cha
             })
         } else { a.chans.push(c) }
     }
+    for c in old.values_view() { if c.preview { a.chans.push(c.clone()) } }
     a.sort_chans()
     a.dirty = true
     if a.find(a.active) is .None && a.chans.len() > 0 {
@@ -657,6 +867,7 @@ fn App.apply_sync(mut a: App, move me: str, move users: Map<str, User>, move cha
 /// Slack says that something is unread, not how much; the messages we have tell the rest.
 fn App.apply_counts(mut a: App, list: Vec<Count>) {
     let me = a.me.clone()
+    a.counted = true
     for n in list {
         let i = a.find(n.id) ?? continue
         let read = ts_num(n.last_read)
@@ -668,6 +879,10 @@ fn App.apply_counts(mut a: App, list: Vec<Count>) {
     }
     a.mark_read()
     a.sort_chans()
+    // Their messages tell how many are unread.
+    let ids: Vec<str> = []
+    for c in a.chans { if c.unread > 0 && c.messages.len() == 0 && !a.is_muted(c.id) && ids.len() < 20 { ids.push(c.id.clone()) } }
+    if ids.len() > 0 { a.out.push(.Backfill { ids }) }
 }
 
 /// Unread messages among the loaded ones; at least 1, because this is only asked where something is unread.
@@ -796,6 +1011,7 @@ fn App.receive(mut a: App, id: str, move m: Message) {
     }
     if id == a.active { a.dirty = true }
     if is_new && !mine && !visible { a.maybe_notify(i, m, my_thread) }
+    if m.parent_id != "" && visible { a.mark_thread() }
     if m.parent_id == "" {
         a.mark_read()
         a.sort_chans()
@@ -821,7 +1037,7 @@ fn App.notify(mut a: App, id: str, ts: str, parent: str, title: str, body: str) 
     let note = "$id|$ts|$parent"
     let all = a.notified.get_cloned_str(id) ?? []
     if all.contains(note) { return }
-    a.fx.push(.Notify { id: note.clone(), title: title.clone(), body: if body == "" { "New message" } else { body.clone() } })
+    a.fx.push(.Notify { id: note.clone(), title: title.clone(), body: if body == "" || !a.prefs.notify_text { "New message" } else { body.clone() } })
     all.push(note)
     a.notified.insert(id.clone(), all)
 }
@@ -847,14 +1063,14 @@ fn App.set_reaction(mut a: App, id: str, ts: str, kind: str, user: str, added: b
 
 /// Safe to repeat, because my own reactions arrive both locally and as a live event.
 pub fn react_to(mut list: Vec<Reaction>, kind: str, user: str, mine: bool, added: bool) {
-    let at = list.find_index { r => r.kind == kind }
+    let at = list.find_index { r => plain_name(r.kind) == plain_name(kind) }
     if at is .Some(i) {
         let known = list[i].users.contains(user)
         if added {
             if !known && !(mine && list[i].mine) {
                 list[i].count += 1
                 list[i].users.push(user.clone())
-                if mine { list[i].mine = true }
+                if mine { list[i].mine = true; list[i].kind = kind.clone() }
             }
         } else {
             // Very popular reactions list only some users, so an unknown one still counts.
@@ -875,7 +1091,7 @@ pub fn react_to(mut list: Vec<Reaction>, kind: str, user: str, mine: bool, added
 fn App.mark_read(mut a: App) {
     if !a.focused || !(a.screen is .Channel) || a.hold_unread { return }
     let i = a.find(a.active) ?? return
-    if !a.chans[i].loaded || a.chans[i].has_newer { return }
+    if !a.chans[i].loaded || a.chans[i].has_newer || a.chans[i].preview { return }
     a.chans[i].unread = 0
     a.chans[i].mentions = 0
     if a.notified.remove(a.active) is .Some(ids) { a.fx.push(.Dismiss(ids.clone())) }
@@ -925,18 +1141,31 @@ fn App.mark_all_read(mut a: App) {
     a.dirty = true
 }
 
+/// The number in the Dock: messages to me and what is new in Activity. A dot when other things are unread.
 pub fn App.update_badge(mut a: App) {
-    let mentions: u32 = 0
+    let n = a.news.dock
     let any = false
     for c in a.chans {
         if c.unread == 0 || a.is_muted(c.id) { continue }
         any = true
-        mentions += c.mentions
+        if c.kind.is_dm() { n += std.num.max(c.unread, c.mentions) }
     }
-    let badge = if mentions > 0 { "$mentions" } else if any { "•" } else { "" }
+    let badge = if n > 0 { "$n" } else if any { "•" } else { "" }
     if badge != a.badge {
         a.badge = badge.clone()
         a.fx.push(.Badge(badge))
+    }
+}
+
+/// The open thread has been read up to its last reply.
+fn App.mark_thread(mut a: App) {
+    if !a.focused || a.is_preview(a.active) || !(a.screen is .Channel) { return }
+    let parent = ""
+    if a.right is .Thread(ts) { parent = ts.clone() } else { return }
+    let k = a.replies.len()
+    while k > 1 {
+        k -= 1
+        if a.replies[k].is_sent() { a.out.push(.MarkThread { id: a.active.clone(), parent, ts: a.replies[k].id.clone() }); return }
     }
 }
 
@@ -984,7 +1213,8 @@ fn App.show(mut a: App, id: str) {
     if a.active != id {
         a.leave()
         a.active = id.clone()
-        a.prefs.last_channel = id.clone()
+        let inside = !a.is_preview(id)
+        if inside { a.prefs.last_channel = id.clone() }
         a.feed = Feed { view: a.feed.view }
         a.loading_older = false
         a.hold_unread = false
@@ -996,18 +1226,23 @@ fn App.show(mut a: App, id: str) {
         if a.right is .Thread(_) | .Details(_) { a.right = .None; a.replies = [] }
         if a.find(id) is .Some(i) { if a.chans[i].unread > 0 { a.new_since = ts_num(a.chans[i].last_read) } }
         a.main.box.set(a.prefs.drafts.get_cloned_str(id) ?? "")
-        if !a.bookmarks.contains_str(id) { a.out.push(.LoadBookmarks { id: id.clone() }) }
+        if inside && !a.bookmarks.contains_str(id) { a.out.push(.LoadBookmarks { id: id.clone() }) }
     }
     a.mark_read()
     a.dirty = true
     a.out.push(.OpenChannel { id: id.clone() })
 }
 
-fn App.leave(mut a: App) {
+/// What is written and not sent stays for the next time.
+fn App.keep_draft(mut a: App) {
     if a.main.editing == "" {
         let text = a.main.box.text.trim()
         if text == "" { let _ = a.prefs.drafts.remove(a.active) } else { a.prefs.drafts.insert(a.active.clone(), text) }
     }
+}
+
+fn App.leave(mut a: App) {
+    a.keep_draft()
     a.main = Composer { width: a.main.width }
     // Long histories are only worth keeping while they are open.
     if a.find(a.active) is .Some(i) {
@@ -1035,6 +1270,32 @@ fn App.load_older(mut a: App) {
     }
 }
 
+fn App.load_newer(mut a: App) {
+    if a.loading_newer { return }
+    let i = a.find(a.active) ?? return
+    if !a.chans[i].has_newer || !a.chans[i].loaded { return }
+    let k = a.chans[i].messages.len()
+    while k > 0 {
+        k -= 1
+        if a.chans[i].messages[k].is_sent() {
+            a.out.push(.LoadNewer { id: a.active.clone(), after: a.chans[i].messages[k].id.clone() })
+            a.loading_newer = true
+            return
+        }
+    }
+}
+
+/// The first and the last day the calendar offers for the open conversation.
+pub fn App.days(a: App) -> (i64, i64) {
+    let today = (a.now + a.zone) / 86400
+    let i = a.find(a.active) ?? return (today, today)
+    let first = (a.chans[i].created + a.zone) / 86400
+    (if a.chans[i].limited { std.num.max(first, today - FREE_DAYS) } else { first }, today)
+}
+
+/// How far back Slack's free plan goes.
+const FREE_DAYS: i64 = 90
+
 fn App.latest(mut a: App) {
     if a.find(a.active) is .Some(i) {
         if a.chans[i].has_newer {
@@ -1049,7 +1310,7 @@ fn App.latest(mut a: App) {
 
 /// Opens a conversation at one message, loading that part of the history when needed.
 fn App.jump(mut a: App, id: str, ts: str, thread: str) {
-    if a.find(id) is .None { a.fx.push(.Open(a.permalink(id, ts, thread))); return }
+    if a.find(id) is .None { a.out.push(.LookIn { id: id.clone(), ts: ts.clone(), thread: thread.clone(), url: a.permalink(id, ts, thread) }); return }
     a.select(id)
     let anchor = if thread != "" { thread.clone() } else { ts.clone() }
     let i = a.find(id) ?? return
@@ -1134,13 +1395,14 @@ fn App.open_link(mut a: App, url: str) {
     }
     if url.starts_with("slack-channel:") {
         let id = url[14..url.len()].clone()
-        if a.find(id) is .Some(_) { a.select(id) } else { a.fx.push(.Open("https://${a.space.domain}/archives/$id")) }
+        if a.find(id) is .Some(_) { a.select(id) } else { a.out.push(.LookIn { id, ts: "", thread: "", url: "https://${a.space.domain}/archives/$id" }) }
         return
     }
     if url.starts_with("slack-") { return }
     if archive_link(url, a.space.domain) is .Some(l) {
         if l.1 != "" { a.jump(l.0, l.1, l.2); return }
-        if a.find(l.0) is .Some(_) { a.select(l.0); return }
+        if a.find(l.0) is .Some(_) { a.select(l.0) } else { a.out.push(.LookIn { id: l.0.clone(), ts: "", thread: "", url: url.clone() }) }
+        return
     }
     if is_openable_url(url) { a.fx.push(.Open(url.clone())) }
 }
@@ -1163,7 +1425,7 @@ pub fn archive_link(url: str, domain: str) -> Option<(str, str, str)> {
 
 fn App.open_file(mut a: App, f: FileInfo) {
     let kind = f.kind.lower()
-    if kind != "canvas" && kind != "quip" && f.full.ok() { a.popup = .Viewer { file: f.clone() } }
+    if kind != "canvas" && kind != "quip" && (f.full.ok() || f.video != "") { a.popup = .Viewer { file: f.clone() } }
     else if is_openable_url(f.permalink) { a.fx.push(.Open(f.permalink.clone())) }
 }
 
@@ -1176,7 +1438,7 @@ fn App.huddle(mut a: App, id: str) {
 
 fn App.step(mut a: App, down: bool, unread: bool) {
     let order: Vec<u64> = []
-    for g in a.groups() { order.append_move(g.items.clone()) }
+    for g in a.groups() { order.append_move(g.items.clone()); if a.prefs.opened.contains(g.id) { order.append_move(g.quiet.clone()) } }
     let n = order.len()
     if n < 2 { return }
     let at = order.find_index { i => a.chans[i].id == a.active } ?? 0
@@ -1205,6 +1467,7 @@ fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Ve
     let n = if thread { a.replies.len() } else { a.chans[i].messages.len() }
     if !thread {
         if a.chans[i].has_older { out.push(Row { key: 1, kind: .Older, h: 44.0 }) }
+        else if a.chans[i].limited { out.push(Row { key: 13, kind: .Limit, h: 96.0 }) }
         else if a.chans[i].loaded {
             let about = "${a.chans[i].name}${a.chans[i].purpose}"
             out.push(Row { key: hash_text(3, about), kind: .Intro, h: if a.chans[i].kind is .Dm { 150.0 } else { 92.0 } })
@@ -1217,7 +1480,7 @@ fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Ve
         if !thread {
             let same = if prev is .Some(p) { a.chans[i].messages[p].date == m.date } else { false }
             if !same {
-                out.push(Row { key: hash_text(5, m.date), kind: .Date(m.date.clone()), h: 42.0 })
+                out.push(Row { key: hash_text(5, m.date), kind: .Date(m.date.clone()), ix: k, h: 42.0 })
                 prev = .None
             }
             if !new_shown && is_unread(m, a.new_since, a.me) {
@@ -1334,9 +1597,12 @@ pub fn App.sync(mut a: App) {
     }
 }
 
+/// A longer text scrolls.
+const COMPOSER_LINES: u64 = 10
+
 pub fn composer_h(f: Fonts, c: Composer, width: f32) -> f32 {
     let lines = box_lines(f, c.box.text, TEXT, width).len()
-    let shown = std.num.min(lines, 10).to_f32()
+    let shown = std.num.min(lines, COMPOSER_LINES).to_f32()
     let h: f32 = 16.0 + shown * LINE_H + 40.0 + 28.0
     if c.uploads.len() > 0 { h += 34.0 }
     if c.editing != "" { h += 24.0 }
@@ -1346,7 +1612,6 @@ pub fn composer_h(f: Fonts, c: Composer, width: f32) -> f32 {
 fn App.feed_h(mut a: App) -> f32 {
     a.main.width = a.stage_w() - 40.0 - 26.0
     let h = a.h - HEAD_H - composer_h(a.fonts, a.main, a.main.width)
-    if a.bookmarks.get_view_str(a.active) is .Some(b) { if b.len() > 0 { h -= 32.0 } }
     if a.find(a.active) is .Some(i) { if a.chans[i].huddle() is .Some(_) { h -= 40.0 } }
     if h < 60.0 { 60.0 } else { h }
 }
@@ -1385,13 +1650,14 @@ fn App.clock(a: App) -> str {
 }
 
 pub fn App.outgoing(a: App, pane: Pane, text: str) -> Option<Outgoing> {
-    if a.find(a.active) is .None { return .None }
+    let i = a.find(a.active)?
+    if a.is_gone(a.chans[i]) { return .None }
     let c = if pane == .Reply { a.reply } else { a.main }
     let parent = ""
     if pane == .Reply {
         if a.right is .Thread(ts) { parent = ts.clone() } else { return .None }
     }
-    .Some(Outgoing { channel_id: a.active.clone(), text: text.clone(), mentions: c.mentions.clone(), broadcast: parent != "" && c.broadcast, parent_id: parent })
+    .Some(Outgoing { channel_id: a.active.clone(), text: tone_text(text, a.settings.tone), mentions: c.mentions.clone(), broadcast: parent != "" && c.broadcast, parent_id: parent })
 }
 
 fn App.clear_composer(mut a: App, pane: Pane) {
@@ -1404,11 +1670,12 @@ fn App.clear_composer(mut a: App, pane: Pane) {
 
 fn App.submit(mut a: App, pane: Pane) {
     if pane == .Field { a.accept_popup(); return }
+    if a.is_preview(a.active) { return }
     let c = if pane == .Reply { a.reply.clone() } else { a.main.clone() }
     let text = c.box.text.trim()
     if c.editing != "" {
         if text == "" { a.popup = .ConfirmDelete { ts: c.editing.clone() }; return }
-        a.out.push(.Edit { id: a.active.clone(), ts: c.editing.clone(), text, mentions: c.mentions.clone() })
+        a.out.push(.Edit { id: a.active.clone(), ts: c.editing.clone(), text: tone_text(text, a.settings.tone), mentions: c.mentions.clone() })
         a.stop_edit(pane)
         return
     }
@@ -1508,12 +1775,12 @@ fn App.edit_last(mut a: App, pane: Pane) {
 
 fn App.react(mut a: App, ts: str, name: str) {
     let m = a.message(ts) ?? return
-    let base = name[0..name.find("::") ?? name.len()].clone()
+    let base = plain_name(name)
     // My own reaction may carry a skin tone; removing it needs the exact name.
-    let exact = name.clone()
+    let exact = toned(base, a.settings.tone)
     let add = true
     for r in m.reactions {
-        if r.mine && r.kind[0..r.kind.find("::") ?? r.kind.len()] == base { exact = r.kind.clone(); add = false }
+        if r.mine && plain_name(r.kind) == base { exact = r.kind.clone(); add = false }
     }
     if add { a.remember_emoji(base) }
     let (id, me) = (a.active.clone(), a.me.clone())
@@ -1521,16 +1788,19 @@ fn App.react(mut a: App, ts: str, name: str) {
     a.out.push(.React { id: a.active.clone(), ts: ts.clone(), name: exact, add })
 }
 
+/// Until Slack tells the new counts, the one used last comes first.
 fn App.remember_emoji(mut a: App, name: str) {
-    a.prefs.recent_emoji.retain { e => e != name }
-    a.prefs.recent_emoji.insert(0, name.clone()) ?? ()
-    a.prefs.recent_emoji.truncate(18)
+    a.settings.used.retain { e => e != name }
+    a.settings.used.insert(0, name.clone()) ?? ()
 }
 
+/// My own choice, then the emoji I use most, then Slack's.
 pub fn App.quick_reactions(a: App) -> Vec<str> {
     let out: Vec<str> = []
-    for e in a.prefs.recent_emoji { if out.len() < 3 { out.push(e.clone()) } }
-    for e in ["white_check_mark", "eyes", "raised_hands"] { if out.len() < 3 && !out.contains(e) { out.push(e.clone()) } }
+    let common: Vec<str> = ["white_check_mark", "eyes", "raised_hands"]
+    for list in [a.settings.quick.clone(), a.settings.used.clone(), common] {
+        for e in list { if out.len() < 3 && !out.contains(e) { out.push(e.clone()) } }
+    }
     out
 }
 
@@ -1580,7 +1850,8 @@ fn App.suggestions(a: App, trigger: u8, query: str) -> Vec<Suggestion> {
             }
         }
     } else if trigger == ':' {
-        for name in a.emoji_matches(query, 8) { found.push(Ranked { rank: found.len().to_u32(), name: "", item: Suggestion { label: ":$name:", insert: ":$name: ", emoji: name.clone() } }) }
+        let names = a.emoji_matches(query, true, true)
+        for name in names[0..std.num.min(names.len(), 8)] { found.push(Ranked { rank: found.len().to_u32(), name: "", item: Suggestion { label: ":$name:", insert: ":${toned(name, a.settings.tone)}: ", emoji: toned(name, a.settings.tone) } }) }
     } else {
         for c in COMMANDS { if c.0.starts_with(query) { found.push(Ranked { rank: found.len().to_u32(), name: "", item: Suggestion { label: "/${c.0}", detail: c.1.clone(), insert: "/${c.0} " } }) } }
     }
@@ -1592,24 +1863,24 @@ fn App.suggestions(a: App, trigger: u8, query: str) -> Vec<Suggestion> {
     [found[i].item.clone() for i in 0..std.num.min(found.len(), 8)]
 }
 
-/// Emoji names matching `query`, best first.
-fn App.emoji_matches(a: App, query: str, limit: u64) -> Vec<str> {
+/// Emoji names matching `query`, best first: the standard ones, the workspace's, or both.
+fn App.emoji_matches(a: App, query: str, standard: bool, own: bool) -> Vec<str> {
     let found: Vec<(u32, str)> = []
     let at: u64 = 0
-    while at < EMOJI.len() {
+    while standard && at < EMOJI.len() {
         let tab = std.bytes.find_byte(EMOJI, at, EMOJI.len(), '\t')
         let name = EMOJI[at..tab].clone()
         at = std.bytes.find_byte(EMOJI, tab, EMOJI.len(), '\n') + 1
         // Cheap test first: most names do not contain the text at all.
         if name.contains(query) { if score(query, name) is .Some(s) { found.push((s, name)) } }
     }
-    for name in a.custom.keys_view() { if score(query, name) is .Some(s) { found.push((s, name.clone())) } }
+    if own { for name in a.custom.keys_view() { if score(query, name) is .Some(s) { found.push((s, name.clone())) } } }
     found.sort_by { x, y =>
-        let (rx, ry) = (a.prefs.recent_emoji.contains(x.1), a.prefs.recent_emoji.contains(y.1))
+        let (rx, ry) = (a.settings.used.contains(x.1), a.settings.used.contains(y.1))
         if x.0 != y.0 { x.0.cmp(y.0) } else if rx != ry { if rx { .Less } else { .Greater } }
         else if x.1.len() != y.1.len() { x.1.len().cmp(y.1.len()) } else { x.1.cmp(y.1) }
     }
-    [found[i].1.clone() for i in 0..std.num.min(found.len(), limit)]
+    [f.1.clone() for f in found]
 }
 
 fn App.accept(mut a: App, pane: Pane, ix: u64) {
@@ -1637,6 +1908,7 @@ fn App.open_popup(mut a: App, p: Popup) {
     if p is .Status { if a.users.get_view_str(a.me) is .Some(u) { value = u.status_text.clone() } }
     if p is .Topic { if a.find(a.active) is .Some(i) { value = a.chans[i].topic.clone() } }
     a.popup = p.clone()
+    if p is .Days(day) { a.month = day }
     a.pick = 0
     a.lists[EMOJI_LIST.to_u64()] = 0.0
     a.picked = []
@@ -1644,6 +1916,9 @@ fn App.open_popup(mut a: App, p: Popup) {
     a.refresh_emoji()
     if p.typed() { a.focus = .Field; a.refocus = true }
 }
+
+/// After a choice: menus close, the settings stay.
+fn App.done(mut a: App) { if !(a.popup is .Settings(_)) { a.close_popup() } }
 
 fn App.close_popup(mut a: App) {
     a.popup = .None
@@ -1655,7 +1930,14 @@ fn App.close_popup(mut a: App) {
 fn App.refresh_emoji(mut a: App) {
     if !(a.popup is .Emoji { .. }) { return }
     let query = a.field.text.trim().lower().replace(" ", "_").trim_matches(":")
-    if query != "" { a.emoji_items = a.emoji_matches(query, 180); return }
+    if query != "" {
+        let standard = a.emoji_matches(query, true, false)
+        let own = a.emoji_matches(query, false, true)
+        a.emoji_found = [standard.len(), own.len()]
+        a.emoji_items = if a.emoji_own { own } else { standard }
+        return
+    }
+    let used: Vec<str> = [e.clone() for e in a.settings.used if a.custom.contains_str(e) == a.emoji_own]
     let all: Vec<(u64, str)> = []
     let at: u64 = 0
     while at < EMOJI.len() {
@@ -1663,13 +1945,13 @@ fn App.refresh_emoji(mut a: App) {
         if row.order > 0 { all.push((row.category.to_u64() * 10000 + row.order, row.name.clone())) }
         at = next
     }
-    all.sort_by { x, y => x.0.cmp(y.0) }
-    let out = a.prefs.recent_emoji.clone()
-    for e in all { out.push(e.1.clone()) }
-    let own = a.custom.keys()
-    own.sort()
-    out.append_move(own)
-    a.emoji_items = out
+    a.emoji_found = [all.len(), a.custom.len()]
+    let rest: Vec<str> = []
+    if a.emoji_own { rest = a.custom.keys(); rest.sort() }
+    else { all.sort_by { x, y => x.0.cmp(y.0) }; for e in all { rest.push(e.1.clone()) } }
+    // Two rows of the ones used most, then everything.
+    a.emoji_items = used[0..std.num.min(used.len(), EMOJI_COLS * 2)].to_vec()
+    a.emoji_items.append_move(rest)
 }
 
 /// A row in the switcher: (kind, id or text) where kind is 0 search, 1 conversation, 2 person.
@@ -1679,15 +1961,19 @@ pub fn App.jumps(a: App) -> Vec<(u8, str)> {
     let found: Vec<(u32, f64, u8, str)> = []
     let peers: Set<str> = Set.new()
     for c in a.chans {
+        if c.preview { continue }
         let p = c.peer(a.me)
         if p != "" { let _ = peers.insert(p) }
-        // Unread first, then the most recently active.
-        if score(query, c.name) is .Some(s) { found.push((s * 2 + if c.unread == 0 { 1u32 } else { 0 }, 0.0 - c.last_activity, 1, c.id.clone())) }
+        if score(query, c.name) is .Some(s) {
+            // A name should find the person before the groups they are in. Without a name, what is unread comes first.
+            let group: u32 = if query != "" && c.kind is .GroupDm { 2 } else { 0 }
+            found.push((s * 4 + group + if c.unread == 0 { 1u32 } else { 0 }, 0.0 - c.last_activity, 1, c.id.clone()))
+        }
     }
     if query != "" {
         for u in a.users.values_view() {
             if u.deleted || u.is_bot || peers.contains(u.id) { continue }
-            if best_score(query, u) is .Some(s) { found.push((s * 2 + 1, 0.0, 2, u.id.clone())) }
+            if best_score(query, u) is .Some(s) { found.push((s * 4 + 1, 0.0, 2, u.id.clone())) }
         }
     }
     found.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else { .Equal } }
@@ -1747,7 +2033,8 @@ fn App.pick_emoji(mut a: App, name: str) {
     a.close_popup()
     if ts != "" { a.react(ts, name); return }
     a.remember_emoji(name)
-    if was_reply { a.reply.box.insert(":$name: ") } else { a.main.box.insert(":$name: ") }
+    let text = ":${toned(name, a.settings.tone)}: "
+    if was_reply { a.reply.box.insert(text) } else { a.main.box.insert(text) }
 }
 
 fn App.start_dm(mut a: App) {
@@ -1767,7 +2054,7 @@ fn App.create_channel(mut a: App, private: bool) {
 fn App.save_status(mut a: App, text: str) {
     let (emoji, rest) = split_status(text)
     a.out.push(.SetStatus { emoji, text: rest, expires: 0 })
-    a.close_popup()
+    a.done()
 }
 
 fn App.menu(mut a: App, item: MenuItem) {
@@ -1960,21 +2247,25 @@ pub fn Msg.takes_focus(m: Msg) -> bool {
 // -- Messages from the window -----------------------------------------------------------------
 
 pub fn App.update(mut a: App, move msg: Msg) {
+    if msg is .Key { .. } | .Type { .. } | .Mark { .. } | .Place { .. } | .PlaceWord { .. } | .FocusBox(_) | .Window(_) { a.lit = a.ms }
+    if msg is .Profile(_) | .MessageUser(_) | .Link(_) { a.peek_open = false; a.peek_since = 0 }
     match move msg {
         .Net => {}
         .Window(i) => {
             if i.w > 100.0 { a.w = i.w; a.h = i.h }
+            if i.scale != a.scale { a.scale = i.scale; a.rescaled = true }
             if i.focused != a.focused {
                 a.focused = i.focused
                 if a.focused {
                     a.mark_read()
+                    a.mark_thread()
                 } else { a.fx.push(.SavePrefs); a.fx.push(.SaveSnapshot) }
             }
         }
         .Minute => {
             if a.toast != "" && a.now >= a.toast_until { a.toast = "" }
         }
-        .Close => { a.fx.push(.SavePrefs); a.fx.push(.SaveSnapshot); a.fx.push(.Quit) }
+        .Close => { a.keep_draft(); a.fx.push(.SavePrefs); a.fx.push(.SaveSnapshot); a.fx.push(.Quit) }
         .Open(id) => a.select(id)
         .Back => a.navigate(true)
         .Forward => a.navigate(false)
@@ -1989,14 +2280,21 @@ pub fn App.update(mut a: App, move msg: Msg) {
             if thread { a.thread.scroll(dy) } else {
                 a.feed.scroll(dy)
                 if dy < 0.0 && a.feed.list.anchor.row < 6 { a.load_older() }
+                if dy > 0.0 && a.feed.list.shown().end + 6 >= a.feed.rows.len() { a.load_newer() }
             }
         }
         .Latest => a.latest()
+        .Day(day) => { a.close_popup(); a.out.push(.LoadDay { id: a.active.clone(), day }) }
+        .Month(next) => {
+            let d = std.time.civil_from_days(a.month)
+            let first = a.month - d.day.to_i64() + 1
+            a.month = if next { first + std.time.days_in_month(d.year, d.month).to_i64() } else { first - 1 }
+        }
         .Thread(ts) => a.open_thread(ts)
         .CloseRight => { a.right = .None; a.replies = []; a.focus = .Main; a.refocus = true }
         .Details(tab) => a.details(tab)
         .Profile(id) => { if a.users.contains_str(id) { a.right = .Profile(id); a.replies = []; a.popup = .None } }
-        .Link(url) => a.open_link(url)
+        .Link(url) => { if a.popup is .Links { a.close_popup() }; a.open_link(url) }
         .File(f) => a.open_file(f)
         .Download(f) => {
             if f.download_url != "" { a.say("Downloading ${f.name}…", false); a.out.push(.Download { url: f.download_url.clone(), name: f.name.clone() }) }
@@ -2021,7 +2319,15 @@ pub fn App.update(mut a: App, move msg: Msg) {
             if a.prefs.closed.contains(id) { a.prefs.closed.retain { x => x != id } } else { a.prefs.closed.push(id) }
             a.fx.push(.SavePrefs)
         }
+        .More(id) => {
+            if a.prefs.opened.contains(id) { a.prefs.opened.retain { x => x != id } } else { a.prefs.opened.push(id) }
+            a.fx.push(.SavePrefs)
+        }
+        .EmojiTab(own) => { a.emoji_own = own; a.pick = 0; a.lists[EMOJI_LIST.to_u64()] = 0.0; a.refresh_emoji(); a.refocus = true }
         .ToggleSide => { a.prefs.side_hidden = !a.prefs.side_hidden; a.fx.push(.SavePrefs) }
+        .Set(s) => a.set(s)
+        .TestNotification => a.fx.push(.Notify { id: "test-${a.now}", title: "Relay", body: "Notifications work." })
+        .About => a.fx.push(.About)
         .SignIn => a.fx.push(.SignIn)
         .SignOut => { a.close_popup(); a.fx.push(.SignOut) }
         .Switch(id) => { a.close_popup(); a.fx.push(.SavePrefs); a.fx.push(.Switch(id)) }
@@ -2037,7 +2343,8 @@ pub fn App.update(mut a: App, move msg: Msg) {
             }
         }
         .Mark { pane, text } => a.with_box(pane) { mut b => b.marked = text.clone(); b.rev += 1 }
-        .Place { pane, at, select } => { a.focus = pane; a.with_box(pane) { mut b => b.move_to(at, select) }; a.suggest(pane) }
+        .PlaceDone => a.box_drag = .None
+        .Place { pane, at, select } => { a.focus = pane; a.box_drag = .Some(pane); a.with_box(pane) { mut b => b.move_to(at, select) }; a.suggest(pane) }
         .PlaceWord { pane, at } => {
             a.focus = pane
             a.with_box(pane) { mut b =>
@@ -2056,14 +2363,14 @@ pub fn App.update(mut a: App, move msg: Msg) {
         .Preset(i) => {
             let s = STATUSES[i]
             a.out.push(.SetStatus { emoji: s.emoji.clone(), text: s.text.clone(), expires: if s.secs > 0 { a.now + s.secs } else { 0 } })
-            a.close_popup()
+            a.done()
         }
         .SaveStatus { clear } => { let t = if clear { "" } else { a.field.text.trim() }; a.save_status(t) }
         .CreateChannel { private } => a.create_channel(private)
         .StartDm => a.start_dm()
         .Unpick(id) => a.picked.retain { p => p != id }
-        .SetAway(away) => { a.out.push(.SetAway { away }); a.close_popup() }
-        .Snooze(minutes) => { a.out.push(.Snooze { minutes }); a.close_popup() }
+        .SetAway(away) => { a.out.push(.SetAway { away }); a.done() }
+        .Snooze(minutes) => { a.out.push(.Snooze { minutes }); a.done() }
         .Quiet => { a.prefs.notifications_off = !a.prefs.notifications_off; a.fx.push(.SavePrefs) }
         .ReadAll => { a.mark_all_read(); a.close_popup() }
         .MessageUser(id) => a.message_user(id)
@@ -2079,6 +2386,10 @@ pub fn App.update(mut a: App, move msg: Msg) {
         }
         .ToastClick => { if a.toast_file != "" { a.fx.push(.Reveal(a.toast_file.clone())) }; a.toast = "" }
         .JoinChannel(id) => a.out.push(.Join { id })
+        .Preview(c) => {
+            if a.find(c.id) is .None { a.chans.push(Conversation { id: c.id.clone(), name: c.name.clone(), kind: .Public, topic: c.topic.clone(), member_count: c.members.to_u32(), open: false, preview: true }); a.sort_chans() }
+            a.select(c.id)
+        }
         .PopAt { popup, x, y } => { a.menu_x = x; a.menu_y = y; a.open_popup(popup) }
         .List { which, dy, most } => {
             let to = a.lists[which.to_u64()] + dy

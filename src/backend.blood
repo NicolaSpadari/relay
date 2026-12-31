@@ -17,9 +17,11 @@ pub fn work(h: Hub, from: std.sync.Channel<Cmd>) needs { Net } {
     loop {
         let job = from.recv() ?? break
         let prefix = failure_prefix(job)
+        // Nobody asked for these and nobody can do anything about them.
+        let silent = job is .MarkRead { .. } | .MarkThread { .. }
         try { h.handle(job)? } catch { e => {
             if e.signed_out() { h.emit(.SignedOut) }
-            else { h.emit(.Error(if prefix == "" { e.text() } else { "$prefix: ${e.text()}" })) }
+            else if !silent { h.emit(.Error(if prefix == "" { e.text() } else { "$prefix: ${e.text()}" })) }
         } }
     }
 }
@@ -161,7 +163,8 @@ fn Hub.initial_sync(h: Hub) -> Vec<str> needs { Net } fails { ApiError } {
     h.emit(synced)
     h.emit(.Sections(sections_of(side)))
     h.emit(.Counts(counts))
-    h.emit(.Muted(muted_of(or_null(got[9]))))
+    h.emit(.News(news_of(or_null(got[7]))))
+    h.emit(.Settings(settings_of(or_null(got[9]))))
     order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
     [order[i].1.clone() for i in 0..std.num.min(order.len(), BACKFILL)]
 }
@@ -233,7 +236,48 @@ fn Hub.load_sections(h: Hub) needs { Net } {
     h.emit(.Sections(sections_of(call(k.method, k.params) ?? return)))
 }
 
-fn Hub.load_muted(h: Hub) needs { Net } { h.emit(.Muted(muted_of(call("users.prefs.get", []) ?? return))) }
+/// The settings that change what the window shows.
+pub fn settings_of(v: std.json.Value) -> Settings {
+    let out = Settings { muted: muted_of(v) }
+    let .Some(p) = v.get_view("prefs") else { return out }
+    out.hides = jstr(p, "sidebar_behavior")
+    out.tone = std.num.max(std.text.parse_i64(jstr(p, "preferred_skin_tone")) ?? jnum(p, "preferred_skin_tone"), 0).to_u32()
+    let used: Vec<(i64, str)> = []
+    let all = std.json.Value.parse(jstr(p, "emoji_use")) ?? std.json.Value.Null
+    if all is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name = std.buf.get<str>(keys, i).clone()
+            used.push((jnum(all, name), name))
+        }
+    }
+    used.sort_by { a, b => b.0.cmp(a.0) }
+    out.used = [used[i].1.clone() for i in 0..std.num.min(used.len(), 40)]
+    if jbool(p, "user_customized_quick_reactions_has_customized") && !jbool(p, "user_customized_quick_reactions_use_frequently_used_emoji") {
+        for k in 1..4u64 {
+            let name = jstr(p, "user_customized_quick_reactions_emoji_$k")
+            if name != "" { out.quick.push(name) }
+        }
+    }
+    out
+}
+
+/// Slack counts Activity by kind. Direct messages have their own numbers in the sidebar.
+pub fn news_of(v: std.json.Value) -> News {
+    let out = News {}
+    let .Some(kinds) = v.get_view("activity_v2") else { return out }
+    if kinds is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name = std.buf.get<str>(keys, i).clone()
+            if name == "dm" || name == "bot_dm_bundle" || name == "channel" { continue }
+            let n = std.num.max(jnum(kinds, name), 0).to_u32()
+            out.all += n
+            if name != "message_reaction" { out.dock += n }
+        }
+    }
+    out
+}
+
+fn Hub.load_settings(h: Hub) needs { Net } { h.emit(.Settings(settings_of(call("users.prefs.get", []) ?? return))) }
 
 /// Custom emoji and their pictures, with aliases followed.
 fn emoji_map(v: std.json.Value) -> Map<str, str> {
@@ -328,6 +372,7 @@ fn Hub.look_up(h: Hub, ids: Vec<str>) -> Vec<User> needs { Net } {
 fn Hub.learn_in(h: Hub, v: std.json.Value, key: str) needs { Net } { if v.get_view(key) is .Some(list) { h.learn(list) } }
 
 fn Hub.page(h: Hub, v: std.json.Value, id: str) -> Vec<Message> needs { Net } {
+    if jbool(v, "is_limited") { h.emit_later(.Limited(id.clone())) }
     h.learn_in(v, "messages")
     h.parse_messages(v, "messages", id)
 }
@@ -349,7 +394,9 @@ fn Hub.backfill(h: Hub, ids: Vec<str>) needs { Net } {
 
 fn Hub.load_counts(h: Hub) needs { Net } fails { ApiError } {
     let k = counts_ask()
-    h.emit(.Counts(counts_of(call(k.method, k.params)?)))
+    let v = call(k.method, k.params)?
+    h.emit(.Counts(counts_of(v)))
+    h.emit(.News(news_of(v)))
 }
 
 fn Hub.load_thread(h: Hub, id: str, parent: str) needs { Net } fails { ApiError } {
@@ -362,15 +409,59 @@ fn Hub.load_thread(h: Hub, id: str, parent: str) needs { Net } fails { ApiError 
     h.emit(.ThreadLoaded { id: id.clone(), parent: head, parent_id: parent.clone(), replies })
 }
 
-fn Hub.load_around(h: Hub, id: str, ts: str) needs { Net } fails { ApiError } {
-    let older = call("conversations.history", [("channel", id.clone()), ("latest", ts.clone()), ("inclusive", "true"), ("limit", "40")])?
+/// `since` is 0, or the time from which to show the first message.
+fn Hub.load_around(h: Hub, id: str, ts: str, since: f64) needs { Net } fails { ApiError } {
+    let older = call("conversations.history", [("channel", id.clone()), ("latest", ts.clone()), ("inclusive", "true"), ("limit", HISTORY_LIMIT)])?
     let messages = h.page(older, id)
     // Asking for what comes after a time gives the newest messages, not the next ones, so the gap is only known
     // to be closed when that page reaches back to it.
     let newer = call("conversations.history", [("channel", id.clone()), ("oldest", ts.clone()), ("limit", HISTORY_LIMIT)])?
     let reaches = !jbool(newer, "has_more")
+    let more = !reaches
     if reaches { messages.append_move(h.page(newer, id)) }
-    h.emit(.AroundLoaded { id: id.clone(), messages, has_older: jbool(older, "has_more"), has_newer: !reaches })
+    else if messages.len() == 0 {
+        // Nothing that old, or Slack hides it: start from the first messages there are.
+        let next = h.page_after(id, ts)?
+        messages = next.0
+        more = next.1
+    }
+    let show = ""
+    if since > 0.0 {
+        if messages.len() == 0 { h.emit(.Info("Nothing was written that far back")); return }
+        for m in messages { show = m.id.clone(); if m.ts >= since { break } }
+    }
+    h.emit(.AroundLoaded { id: id.clone(), messages, has_older: jbool(older, "has_more"), has_newer: more })
+    if show != "" { h.emit(.JumpTo { id: id.clone(), ts: show }) }
+}
+
+fn Hub.load_day(h: Hub, id: str, day: i64) needs { Net } fails { ApiError } {
+    let start = day * 86400 - (std.sys.Clock.zone_offset(std.time.Timestamp { ns: (day * 86400 + 43200) * 1_000_000_000 }) ?? 0)
+    h.load_around(id, "${start + 86400}.000000", start.to_f64())?
+}
+
+/// The page after `after`, and whether more follow. Slack only gives the newest messages of a stretch of time, so this
+/// looks for a stretch that fits in one answer.
+fn Hub.page_after(h: Hub, id: str, after: str) -> (Vec<Message>, bool) needs { Net } fails { ApiError } {
+    let from = ts_num(after).to_i64()
+    let span: i64 = 86400
+    let most = now_secs() + 60 - from
+    let shrunk = false
+    for _ in 0..16u64 {
+        let all = span >= most
+        let params: Vec<(str, str)> = [("channel", id.clone()), ("oldest", after.clone()), ("limit", HISTORY_LIMIT)]
+        if !all { params.push(("latest", "${from + span}.000000")) }
+        let v = call("conversations.history", params)?
+        if jbool(v, "has_more") && span > 60 { span = std.num.min(span, most) / 3; shrunk = true; continue }
+        let messages = h.page(v, id)
+        if !all && (messages.len() == 0 || (messages.len() < 30 && !shrunk)) { span *= if shrunk { 2 } else { 8 }; continue }
+        return (messages, !all)
+    }
+    ([], true)
+}
+
+fn Hub.load_newer(h: Hub, id: str, after: str) needs { Net } fails { ApiError } {
+    let (messages, has_newer) = h.page_after(id, after)?
+    h.emit(.NewerLoaded { id: id.clone(), messages, has_newer })
 }
 
 // -- Commands ---------------------------------------------------------------------------------
@@ -387,15 +478,29 @@ fn on_message(id: str, ts: str) -> Vec<(str, str)> { [("channel", id.clone()), (
 
 fn Hub.handle(h: Hub, move cmd: Cmd) needs { Net } fails { ApiError } {
     match move cmd {
-        .OpenChannel { id } => h.load_channel(id)?
+        .OpenChannel { id } => {
+            try { h.load_channel(id)? } catch { e => {
+                if h.knows(id) || !(e.is_code("not_in_channel") || e.is_code("channel_not_found") || e.is_code("no_permission")) { fail e }
+                h.emit(.Sealed(id))
+            } }
+        }
         .Backfill { ids } => h.backfill(ids)
         .LoadCounts => h.load_counts()?
-        .LoadAround { id, ts } => h.load_around(id, ts)?
+        .LoadAround { id, ts } => h.load_around(id, ts, 0.0)?
+        .LoadDay { id, day } => h.load_day(id, day)?
+        .LookIn { id, ts, thread, url } => {
+            let v = call("conversations.info", [("channel", id)]) ?? std.json.Value.Null
+            let found: Option<Conversation> = .None
+            if v.get_view("channel") is .Some(raw) { found = h.dir.with { mut d => d.conversation(raw) } }
+            if move found is .Some(channel) { h.emit(.Found { channel, ts, thread }) } else { h.emit(.Elsewhere(url)) }
+        }
+        .LoadNewer { id, after } => h.load_newer(id, after)?
         .LoadOlder { id, before } => {
             let v = call("conversations.history", [("channel", id.clone()), ("latest", before), ("limit", HISTORY_LIMIT)])?
             let messages = h.page(v, id)
             h.emit(.OlderLoaded { id, messages, has_older: jbool(v, "has_more") })
         }
+        .MarkThread { id, parent, ts } => tell("subscriptions.thread.mark", [("channel", id), ("thread_ts", parent), ("ts", ts), ("read", "1")])?
         .LoadThread { id, parent } => h.load_thread(id, parent)?
         .MarkRead { id, ts } => tell("conversations.mark", [("channel", id), ("ts", ts)])?
         .Send { temp_id, message } => h.send_message(temp_id, message)
@@ -434,8 +539,8 @@ fn Hub.handle(h: Hub, move cmd: Cmd) needs { Net } fails { ApiError } {
         }
         .Download { url, name } => h.emit(.Downloaded(h.save_file(url, name)?))
         .FetchImage { url, max_px } => {
-            if h.fetch_picture(url, max_px) is .Some(p) { h.emit(.Image { url, w: p.w, h: p.h, rgba: p.rgba.clone() }) }
-            else { h.emit(.Image { url, w: 0, h: 0, rgba: [] }) }
+            let picture = h.fetch_picture(url, max_px)
+            h.emit(.Image { url, picture })
         }
         .Watch { users } => {
             h.dir.with { mut d => d.watched = users.clone() }
@@ -478,6 +583,7 @@ fn Hub.handle(h: Hub, move cmd: Cmd) needs { Net } fails { ApiError } {
         }
         .SetTopic { id, topic } => tell("conversations.setTopic", [("channel", id), ("topic", topic)])?
         .Star { id, add } => tell(if add { "stars.add" } else { "stars.remove" }, [("channel", id)])?
+        .SetTone(n) => tell("users.prefs.set", [("name", "preferred_skin_tone"), ("value", if n == 0 { "" } else { "$n" })])?
         .Mute { id, on } => tell("users.prefs.setNotifications", [("name", "muted"), ("value", "$on"), ("channel_id", id), ("global", "false"), ("sync", "false")])?
     }
 }
@@ -543,7 +649,7 @@ fn Hub.load_hits(h: Hub, move list: HitList) needs { Net } {
     try {
         let hits = match list {
             .Search(q) => h.search(q, "score")?
-            .Mentions => h.search("<@${h.me()}>", "timestamp")?
+            .Mentions => h.activity()?
             .Threads => h.my_threads()?
             .Later => h.later()?
             .Pins(id) => h.pins(id)?
@@ -611,30 +717,79 @@ fn Hub.my_threads(h: Hub) -> Vec<Hit> needs { Net } fails { ApiError } {
     out
 }
 
-/// Slack only says where the saved messages are, so each one is read on its own.
-fn Hub.later(h: Hub) -> Vec<Hit> needs { Net } fails { ApiError } {
-    let v = call("saved.list", [("limit", "40"), ("filter", "saved"), ("include_tombstones", "false")])?
-    let at: Vec<(str, str)> = []
-    if v.get_view("saved_items") is .Some(list) {
-        for i in 0..list.len() {
-            let .Some(x) = list.at_view(i) else { break }
-            if jstr(x, "item_type") == "message" { at.push((jstr(x, "item_id"), jstr(x, "ts"))) }
-        }
-    }
-    // A thread reply is not in the channel's history; asking for its thread at that time finds both kinds.
-    let got = call_all([Ask { method: "conversations.replies", params: [("channel", x.0.clone()), ("ts", x.1.clone()), ("oldest", x.1.clone()), ("latest", x.1.clone()), ("inclusive", "true"), ("limit", "2")] } for x in at])
+/// Where a message is; `thread` is "" when it stands on its own.
+struct Spot { id: str, ts: str, thread: str = "", note: str = "", unread: bool = false, saved: bool = false }
+
+/// Lists such as Activity only say where their messages are, so each one is read on its own. A thread reply is not in
+/// the channel's history; asking for its thread at that time finds both kinds.
+fn Hub.read_spots(h: Hub, spots: Vec<Spot>) -> Vec<Hit> needs { Net } {
+    let got = call_all([Ask { method: "conversations.replies", params: [("channel", x.id.clone()), ("ts", if x.thread == "" { x.ts.clone() } else { x.thread.clone() }), ("oldest", x.ts.clone()), ("latest", x.ts.clone()), ("inclusive", "true"), ("limit", "2")] } for x in spots])
     let out: Vec<Hit> = []
-    for i in 0..at.len() {
+    for i in 0..spots.len() {
         let .Ok(page) = got[i] else { continue }
-        for m in move h.page(page, at[i].0) {
-            if m.id != at[i].1 { continue }
+        let x = spots[i]
+        for m in move h.page(page, x.id) {
+            if m.id != x.ts { continue }
             let thread = m.parent_id.clone()
             m.parent_id = ""
-            out.push(Hit { channel_name: h.dir.with { d => d.place(at[i].0, "") }, channel_id: at[i].0.clone(), thread_ts: thread, saved: true, message: m })
+            out.push(Hit { channel_name: h.dir.with { d => d.place(x.id, "") }, channel_id: x.id.clone(), thread_ts: thread, saved: x.saved, note: x.note.clone(), unread: x.unread, message: m })
             break
         }
     }
     out
+}
+
+fn Hub.activity(h: Hub) -> Vec<Hit> needs { Net } fails { ApiError } {
+    let v = call("activity.feed", [("limit", "30"), ("mode", "chrono_reads_and_unreads"), ("types", "thread_v2,message_reaction,at_user,at_user_group,at_channel,at_everyone,keyword")])?
+    let spots: Vec<Spot> = []
+    let .Some(list) = v.get_view("items") else { return [] }
+    let people: Set<str> = Set.new()
+    h.dir.with { d =>
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            let .Some(item) = x.get_view("item") else { continue }
+            let who = jstr2(item, "reaction", "user")
+            if who != "" && !d.users.contains_str(who) { let _ = people.insert(who) }
+        }
+    }
+    if people.len() > 0 { h.emit(.Users(h.look_up(people.items()))) }
+    h.dir.with { d =>
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            let .Some(item) = x.get_view("item") else { continue }
+            let unread = jbool(x, "is_unread")
+            let kind = jstr(item, "type")
+            if kind == "thread_v2" {
+                let .Some(info) = item.get_view("bundle_info") else { continue }
+                let .Some(payload) = info.get_view("payload") else { continue }
+                let .Some(t) = payload.get_view("thread_entry") else { continue }
+                spots.push(Spot { id: jstr(t, "channel_id"), ts: jstr(t, "latest_ts"), thread: jstr(t, "thread_ts"), note: "replied in a thread", unread })
+                continue
+            }
+            let note = match kind {
+                "at_user" => "mentioned you"
+                "at_user_group" => "mentioned your group"
+                "keyword" => "used one of your keywords"
+                "message_reaction" => "${first_of(d.user_name(jstr2(item, "reaction", "user")), "Someone", "")} reacted ${reaction_emoji(jstr2(item, "reaction", "name"))}"
+                _ => "notified the channel"
+            }
+            spots.push(Spot { id: jstr2(item, "message", "channel"), ts: jstr2(item, "message", "ts"), thread: jstr2(item, "message", "thread_ts"), note, unread })
+        }
+    }
+    spots.retain { x => x.id != "" && x.ts != "" }
+    h.read_spots(spots)
+}
+
+fn Hub.later(h: Hub) -> Vec<Hit> needs { Net } fails { ApiError } {
+    let v = call("saved.list", [("limit", "40"), ("filter", "saved"), ("include_tombstones", "false")])?
+    let spots: Vec<Spot> = []
+    if v.get_view("saved_items") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            if jstr(x, "item_type") == "message" { spots.push(Spot { id: jstr(x, "item_id"), ts: jstr(x, "ts"), saved: true }) }
+        }
+    }
+    h.read_spots(spots)
 }
 
 fn Hub.pins(h: Hub, id: str) -> Vec<Hit> needs { Net } fails { ApiError } {
@@ -783,6 +938,7 @@ fn Hub.handle_event(h: Hub, ev: std.json.Value) needs { Net } {
         "channel_marked" | "im_marked" | "group_marked" | "mpim_marked" => {
             h.emit(.Marked { id: channel, ts: jstr(ev, "ts"), unread: std.num.max(jnum(ev, "unread_count_display"), 0).to_u32(), mentions: std.num.max(jnum(ev, "mention_count_display"), 0).to_u32() })
         }
+        "badge_counts_updated" => h.emit(.News(news_of(ev)))
         "presence_change" | "manual_presence_change" => {
             let online = jstr(ev, "presence") == "active"
             let users = jstrs(ev, "users")
@@ -813,7 +969,7 @@ fn Hub.handle_event(h: Hub, ev: std.json.Value) needs { Net } {
         "channel_joined" | "group_joined" | "im_open" | "mpim_open" | "im_created" => { if channel != "" && !h.knows(channel) { h.add_channel(channel) ?? () } }
         "channel_archive" | "group_archive" | "channel_left" | "group_left" | "channel_deleted" => { if channel != "" { h.forget(channel) } }
         "star_added" | "star_removed" => { let id = jstr2(ev, "item", "channel"); if jstr2(ev, "item", "type") != "message" && id != "" { h.emit(.Starred { id, on: kind == "star_added" }) } }
-        "pref_change" => { let name = jstr(ev, "name"); if name == "muted_channels" || name == "all_notifications_prefs" { h.load_muted() } }
+        "pref_change" => { let name = jstr(ev, "name"); if name == "muted_channels" || name == "all_notifications_prefs" || name == "sidebar_behavior" || name == "preferred_skin_tone" || name.starts_with("user_customized_quick") { h.load_settings() } }
         "emoji_changed" => h.load_emoji()
         "dnd_updated" | "dnd_invalidated" => h.load_dnd()
         _ => { if kind.starts_with("channel_section") { h.load_sections() } }

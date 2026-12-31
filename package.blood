@@ -1,8 +1,8 @@
 /// `native/` holds the macOS pieces `ui` does not cover: signing in, the Keychain, requests and live events, right clicks,
-/// dropped files and the window's place.
+/// dropped files, videos and the window's place.
 Package {
     name: "relay"
-    version: "1.0.1"
+    version: "1.1.0"
     toolchain: "0.0.28"
     src: "src"
     entry: "relay.main"
@@ -15,9 +15,9 @@ Package {
     ffi: Ffi {
         symbols: ["relay_*"]
         macos: Link {
-            c_sources: ["native/wire.m", "native/mac.m"]
+            c_sources: ["native/wire.m", "native/mac.m", "native/player.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wno-deprecated-declarations"]
-            frameworks: ["AppKit", "Foundation", "QuartzCore", "Security", "UserNotifications", "WebKit"]
+            frameworks: ["AVFoundation", "AVKit", "AppKit", "Foundation", "QuartzCore", "Security", "UserNotifications", "WebKit"]
         }
     }
 }

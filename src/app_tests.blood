@@ -32,7 +32,7 @@ fn center(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) {
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
-fn click(mut w: ui.Scene<Msg>, mut a: App, id: ui.Id) {
+fn click(mut w: ui.Scene<Msg>, mut a: App, id: ui.Id) needs { Mac } {
     let (x, y) = center(w, id)
     w.input_with(mut a, .Down { x, y }, draw, on)
     w.input_with(mut a, .Up { x, y }, draw, on)
@@ -50,21 +50,23 @@ fn side_row(a: App, id: str) -> ui.Id {
 }
 
 test "the sidebar builds the rows on screen and scrolls to the last one" {
-    let a = sample()
-    for i in 0..80u64 { a.chans.push(Conversation { id: "X$i", name: "room-$i", kind: .Public }) }
-    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(side_row(a, "X0")) is .Some(_) && w.rect_of(side_row(a, "X79")) is .None
-    let (x, y) = center(w, side_row(a, "X0"))
-    w.input_with(mut a, .Wheel { x, y, dy: 9000.0 }, draw, on)
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    let last = w.rect_of(side_row(a, "X79")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
-    assert last.h > 0.0 && last.y > 100.0 && last.y + last.h <= 800.0
-    click(mut w, mut a, side_row(a, "X79"))
-    assert a.active == "X79"
-    w.input_with(mut a, .Wheel { x, y, dy: -9000.0 }, draw, on)
-    assert a.lists[SIDE_LIST.to_u64()] == 0.0
+    provide { Mac } {
+        let a = sample()
+        for i in 0..80u64 { a.chans.push(Conversation { id: "X$i", name: "room-$i", kind: .Public }) }
+        let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(side_row(a, "X0")) is .Some(_) && w.rect_of(side_row(a, "X79")) is .None
+        let (x, y) = center(w, side_row(a, "X0"))
+        w.input_with(mut a, .Wheel { x, y, dy: 9000.0 }, draw, on)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        let last = w.rect_of(side_row(a, "X79")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert last.h > 0.0 && last.y > 100.0 && last.y + last.h <= 800.0
+        click(mut w, mut a, side_row(a, "X79"))
+        assert a.active == "X79"
+        w.input_with(mut a, .Wheel { x, y, dy: -9000.0 }, draw, on)
+        assert a.lists[SIDE_LIST.to_u64()] == 0.0
+    }
 }
 
 fn has_send(a: App, text: str) -> bool {
@@ -73,38 +75,61 @@ fn has_send(a: App, text: str) -> bool {
 }
 
 test "clicking, typing and scrolling reach the app" {
-    let a = sample()
-    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    // The wheel moves the message list off the bottom, and "Latest messages" brings it back.
-    assert a.feed.stick
-    let (x, y) = center(w, panes().child("stage").child("conversation").child("feed").child("wheel"))
-    w.input_with(mut a, .Wheel { x, y, dy: -300.0 }, draw, on)
-    assert !a.feed.stick
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    click(mut w, mut a, panes().child("stage").child("conversation").child("feed").child("jump-at").child("jump"))
-    assert a.feed.stick
-    // Typing goes to the composer once it has focus, and Enter sends.
-    click(mut w, mut a, box_id(.Main))
-    w.input_with(mut a, .Commit { text: "hi" }, draw, on)
-    assert a.main.box.text == "hi"
-    w.input_with(mut a, .Key { key: .Enter }, draw, on)
-    assert a.main.box.text == "" && has_send(a, "hi")
-    assert a.chans[0].messages[60].state is .Pending
-    // A sidebar row opens its conversation.
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    click(mut w, mut a, side_row(a, "C2"))
-    assert a.active == "C2" && a.new_since == 1.0
-    // Cmd+K opens the switcher and typing lands in its field; Escape closes it.
-    w.input_with(mut a, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, on)
-    assert a.popup is .Switcher
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    click(mut w, mut a, box_id(.Field))
-    w.input_with(mut a, .Commit { text: "gen" }, draw, on)
-    assert a.field.text == "gen"
-    w.input_with(mut a, .Key { key: .Enter }, draw, on)
-    assert a.active == "C1" && a.popup is .None
+    provide { Mac } {
+        let a = sample()
+        let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        // The wheel moves the message list off the bottom, and "Latest messages" brings it back.
+        assert a.feed.stick
+        let (x, y) = center(w, panes().child("stage").child("conversation").child("feed").child("wheel"))
+        w.input_with(mut a, .Wheel { x, y, dy: -100.0 }, draw, on)
+        assert !a.feed.stick && !a.is_far()
+        w.input_with(mut a, .Wheel { x, y, dy: -900.0 }, draw, on)
+        assert a.is_far()
+        let _ = a.animate(1000)
+        assert a.animate(1090).0 && a.jump_glow() > 0.2 && a.jump_glow() < 0.8
+        let _ = a.animate(1400)
+        assert a.jump_glow() == 1.0
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        click(mut w, mut a, panes().child("stage").child("conversation").child("feed").child("jump-at").child("jump"))
+        assert a.feed.stick
+        // Typing goes to the composer once it has focus, and Enter sends.
+        click(mut w, mut a, box_id(.Main))
+        w.input_with(mut a, .Commit { text: "hi" }, draw, on)
+        assert a.main.box.text == "hi"
+        // The pointer only selects while the button is down.
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        let (bx, by) = center(w, box_id(.Main))
+        w.input_with(mut a, .Down { x: bx - 40.0, y: by }, draw, on)
+        w.input_with(mut a, .Up { x: bx - 40.0, y: by }, draw, on)
+        w.input_with(mut a, .Move { x: 285.0, y: by }, draw, on)
+        assert a.box_drag is .None && a.main.box.selection() == (2, 2)
+        w.input_with(mut a, .Down { x: bx, y: by }, draw, on)
+        w.input_with(mut a, .Move { x: 200.0, y: by }, draw, on)
+        assert a.main.box.selection() == (0, 2)
+        w.input_with(mut a, .Up { x: 200.0, y: by }, draw, on)
+        w.input_with(mut a, .Move { x: bx, y: by }, draw, on)
+        assert a.main.box.selection() == (0, 2)
+        a.main.box.move_to(2, false)
+        w.input_with(mut a, .Key { key: .Enter }, draw, on)
+        assert a.main.box.text == "" && has_send(a, "hi")
+        assert a.chans[0].messages[60].state is .Pending
+        // A sidebar row opens its conversation.
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        click(mut w, mut a, side_row(a, "C2"))
+        assert a.active == "C2" && a.new_since == 1.0
+        // Cmd+K opens the switcher and typing lands in its field; Escape closes it.
+        w.input_with(mut a, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, on)
+        assert a.popup is .Switcher
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        click(mut w, mut a, box_id(.Field))
+        w.input_with(mut a, .Commit { text: "gen" }, draw, on)
+        assert a.field.text == "gen"
+        w.input_with(mut a, .Key { key: .Enter }, draw, on)
+        assert a.active == "C1" && a.popup is .None
+    }
 }
 
 test "live events: order, duplicates, my own messages and unread counts" {
@@ -268,7 +293,7 @@ test "counts, and reading on another device" {
 
 test "muting and saving are told to Slack" {
     let a = sample()
-    a.apply(.Muted(["C2"]))
+    a.apply(.Settings(Settings { muted: ["C2"] }))
     assert a.is_muted("C2") && !a.is_muted("C1")
     a.update(.PopAt { popup: .ChannelMenu { id: "C2" }, x: 10.0, y: 10.0 })
     a.update(.Menu(.Mute))
@@ -314,27 +339,29 @@ test "message text is selected by dragging and copied with its own line breaks" 
 }
 
 test "right clicks open menus, drops attach, notifications jump" {
-    let a = sample()
-    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    // A press on a message's text starts a selection and leaves the keyboard with the composer.
-    let at = a.feed.list.shown()
-    let body = panes().child("stage").child("conversation").child("feed").child("wheel").child("rows")
-    assert w.rect_of(body) is .Some(_) && at.end > at.first
-    a.update(.PopAt { popup: .MessageMenu { ts: a.chans[0].messages[3].id.clone(), thread: false }, x: 1200.0, y: 780.0 })
-    assert a.popup is .MessageMenu { .. } && a.menu_x == 1200.0
-    w.invalidate()
-    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    let card = w.rect_of(ui.key("root").child("popup").child("at").child("card")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
-    assert card.x > 100.0 && card.x + card.w <= 1240.0 && card.y + card.h <= 800.0
-    a.update(.Menu(.Reply))
-    assert a.right is .Thread(_)
-    a.update(.Dropped { files: ["/tmp/a.png"], x: 1000.0 })
-    a.update(.Dropped { files: ["/tmp/b.png"], x: 400.0 })
-    assert a.reply.uploads.len() == 1 && a.main.uploads.len() == 1
-    a.update(.Notified("C2|77.0|"))
-    assert a.active == "C2" && a.jump_to == "77.0"
+    provide { Mac } {
+        let a = sample()
+        let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        // A press on a message's text starts a selection and leaves the keyboard with the composer.
+        let at = a.feed.list.shown()
+        let body = panes().child("stage").child("conversation").child("feed").child("wheel").child("rows")
+        assert w.rect_of(body) is .Some(_) && at.end > at.first
+        a.update(.PopAt { popup: .MessageMenu { ts: a.chans[0].messages[3].id.clone(), thread: false }, x: 1200.0, y: 780.0 })
+        assert a.popup is .MessageMenu { .. } && a.menu_x == 1200.0
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        let card = w.rect_of(ui.key("root").child("popup").child("at").child("card")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert card.x > 100.0 && card.x + card.w <= 1240.0 && card.y + card.h <= 800.0
+        a.update(.Menu(.Reply))
+        assert a.right is .Thread(_)
+        a.update(.Dropped { files: ["/tmp/a.png"], x: 1000.0 })
+        a.update(.Dropped { files: ["/tmp/b.png"], x: 400.0 })
+        assert a.reply.uploads.len() == 1 && a.main.uploads.len() == 1
+        a.update(.Notified("C2|77.0|"))
+        assert a.active == "C2" && a.jump_to == "77.0"
+    }
 }
 
 test "reading a conversation clears its notifications" {
@@ -353,6 +380,135 @@ test "long lists stop at their ends and settings without the newer keys still lo
     assert a.lists[BROWSE_LIST.to_u64()] == 120.0
     a.update(.List { which: BROWSE_LIST, dy: -500.0, most: 120.0 })
     assert a.lists[BROWSE_LIST.to_u64()] == 0.0
-    let p = std.json.decode<Prefs>(r#"{"last_channel":"C1","drafts":{"C1":"hi"},"recent_emoji":["eyes"],"notifications_off":false,"w":900.0,"h":700.0}"#)?
+    let p = std.json.decode<Prefs>(r#"{"last_channel":"C1","drafts":{"C1":"hi"},"theme":2,"notifications_off":false,"w":900.0,"h":700.0}"#)?
     assert p.closed.len() == 0 && p.display == "" && p.w == 900.0
+}
+
+test "quiet conversations are apart, and what waits for me never is" {
+    let a = sample()
+    a.apply(.Settings(Settings { hides: "hide_inactive_channels", quick: ["top"], used: ["+1", "tada", "top"] }))
+    let i = a.find("C1") ?? 0
+    a.now = 1_800_000_000
+    a.counted = true
+    for c in mut a.chans { c.last_activity = 1_799_999_000.0; c.unread = 0; c.mentions = 0 }
+    a.active = ""
+    a.chans[i].last_activity = 1_700_000_000.0
+    let quiet: Vec<str> = []
+    for g in a.groups() { for k in g.quiet { quiet.push(a.chans[k].id.clone()) } }
+    assert quiet == ["C1"]
+    a.chans[i].unread = 1
+    for g in a.groups() { assert g.quiet.len() == 0 }
+    assert a.quick_reactions() == ["top", "+1", "tada"]
+}
+
+test "times and dates" {
+    let day = std.time.Date { year: 2026, month: 3, day: 5 }
+    assert full_date(day) == "05/03/2026" && short_date(day, day) == "Mar 5"
+    assert short_date(day, std.time.Date { year: 2027, month: 1, day: 1 }) == "05/03/2026"
+}
+
+test "a moving picture shows the frame of its time and only wakes the window while it is on screen" {
+    let ends: Vec<u64> = [100, 150, 300]
+    assert frame_at(ends, 0) == 0 && frame_at(ends, 99) == 0 && frame_at(ends, 100) == 1 && frame_at(ends, 299) == 2
+    assert frame_at(ends, 300) == 0 && frame_at(ends, 720) == 1
+    let none: Vec<u64> = []
+    assert frame_at(none, 5000) == 0
+    let a = App { frame: 7, focused: true, signed: false }
+    a.pics.insert("x", Pic { seen: 7, frames: [[0], [0], [0]], ends })
+    assert a.animate(1010) == (false, 40) && a.moving
+    assert a.moving_ms == 1000
+    assert a.animate(1020) == (false, 30) && !a.moving
+    // Half as often next to the window in use.
+    a.focused = false
+    assert a.animate(1020) == (false, 80)
+    a.focused = true
+    a.frame = 8
+    assert a.animate(1200) == (false, 0)
+    a.frame = 7
+    a.prefs.animate_emoji = false
+    assert a.animate(1200) == (false, 0)
+}
+
+test "emoji of the workspace that arrive late replace their names" {
+    let a = sample()
+    a.active = "C1"
+    a.relay = false
+    a.apply(.CustomEmoji(Map.new()))
+    assert a.relay && a.dirty
+}
+
+test "a name finds the person before their groups" {
+    let a = sample()
+    a.users.insert("U8", User { id: "U8", name: "Emma Stone", handle: "emma" })
+    a.chans.push(Conversation { id: "G7", name: "Emma Stone, Bob", kind: .GroupDm, last_activity: 1_900_000_000.0 })
+    a.field.set("emma")
+    let found = [j.1.clone() for j in a.jumps() if j.0 != 0]
+    assert found == ["U8", "G7"]
+}
+
+test "my skin tone is on every emoji I send, and off with the same click" {
+    let a = sample()
+    a.settings.tone = 3
+    let ts = a.chans[0].messages[5].id.clone()
+    a.react(ts, "+1")
+    assert a.message(ts) is .Some(m) && m.reactions[0].kind == "+1::skin-tone-3" && m.reactions[0].mine
+    a.react(ts, "+1")
+    assert a.message(ts) is .Some(n) && n.reactions.len() == 0
+    a.react(ts, "tada")
+    assert a.message(ts) is .Some(o) && o.reactions[0].kind == "tada"
+    assert tone_text("ok :+1: `:+1:` :wave::skin-tone-6: :tada: 10:30:15", 3) == "ok :+1::skin-tone-3: `:+1:` :wave::skin-tone-6: :tada: 10:30:15"
+    // Others with another tone share the pill.
+    let list: Vec<Reaction> = [Reaction { kind: "+1", count: 2, mine: false, users: ["U2", "U3"] }]
+    react_to(mut list, "+1::skin-tone-3", "U1", true, true)
+    assert list.len() == 1 && list[0].count == 3 && list[0].kind == "+1::skin-tone-3"
+}
+
+test "a card opens on a name the pointer rests on, and stays while it goes there" {
+    let a = sample()
+    let _ = a.animate(1000)
+    a.look_at("U2", 10.0, 20.0)
+    let _ = a.animate(1200)
+    assert !a.peek_open
+    let _ = a.animate(1400)
+    assert a.peek_open
+    a.look_at("", 0.0, 0.0)
+    let _ = a.animate(1500)
+    a.look_at("U2", 0.0, 0.0)
+    let _ = a.animate(1800)
+    assert a.peek_open && a.peek_x == 10.0
+    a.update(.Profile("U2"))
+    let _ = a.animate(2000)
+    assert !a.peek_open
+    a.look_at("", 0.0, 0.0)
+    let _ = a.animate(2100)
+    let _ = a.animate(2400)
+    assert !a.peek_open && a.peek == ""
+}
+
+test "newer messages join at the end of an old part, without moving to it" {
+    let a = sample()
+    let i = a.find("C1") ?? 0
+    a.chans[i].has_newer = true
+    a.load_newer()
+    assert a.loading_newer
+    a.apply(.NewerLoaded { id: "C1", messages: [msg("90000.000100", 90000.0, "U2", "new")], has_newer: false })
+    assert !a.chans[i].has_newer && !a.loading_newer && !a.feed.stick && a.chans[i].messages.len() == 61
+}
+
+test "looking at a channel leaves no trace, and joining keeps it open" {
+    let a = sample()
+    a.focused = true
+    a.update(.Preview(ChannelInfo { id: "C7", name: "books", topic: "", members: 3, joined: false }))
+    assert a.active == "C7" && a.is_preview("C7") && a.prefs.last_channel != "C7"
+    a.apply(.ChannelLoaded { id: "C7", messages: [msg("5.000100", 5.0, "U2", "hello")], opened: true, has_older: false })
+    for c in a.out { assert !(c is .Join { .. }) && !(c is .MarkRead { .. }) }
+    assert !a.snapshot().channels.any({ c => c.id == "C7" })
+    // Listed while it is open, gone after.
+    assert a.groups().any({ g => g.items.any({ i => a.chans[i].id == "C7" }) })
+    a.select("C1")
+    assert !a.groups().any({ g => g.items.any({ i => a.chans[i].id == "C7" }) })
+    a.update(.JoinChannel("C7"))
+    a.apply(.ChannelAdded(Conversation { id: "C7", name: "books", kind: .Public }))
+    a.apply(.OpenConversation { id: "C7" })
+    assert a.active == "C7" && !a.is_preview("C7")
 }

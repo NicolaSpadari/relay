@@ -1,5 +1,6 @@
 // Sign-in, the Keychain and everything that talks to Slack. Tokens and cookies stay in this file: Blood names a
 // method or an address and gets the answer. Requests go through NSURLSession, so macOS does the TLS.
+#import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
@@ -148,7 +149,8 @@ static NSMutableURLRequest *request_for(uint32_t kind, NSString *target, NSData 
         BOOL local = g_base && [target hasPrefix:[g_base stringByAppendingString:@"/"]];
         if (!local && ![url.scheme isEqualToString:@"https"]) return nil;
         r = [NSMutableURLRequest requestWithURL:url];
-        r.timeoutInterval = 600;
+        // Without a word for this long the connection is dead, and whoever waits for it should not wait on.
+        r.timeoutInterval = kind == TO_UPLOAD ? 600 : 30;
         // Shared files need the sign-in; photos, emoji and previews live on other hosts and must not get it.
         if (is_slack(url.host)) [r setValue:cookie forHTTPHeaderField:@"Cookie"];
         if (kind == TO_UPLOAD) {
@@ -159,6 +161,15 @@ static NSMutableURLRequest *request_for(uint32_t kind, NSString *target, NSData 
         }
     }
     return r;
+}
+
+// A video that is played while it loads. The sign-in only goes to Slack.
+AVURLAsset *relay_asset(NSString *address) {
+    NSURL *url = [NSURL URLWithString:address];
+    BOOL local = g_base && [address hasPrefix:[g_base stringByAppendingString:@"/"]];
+    if (!local && !([url.scheme isEqualToString:@"https"] && is_slack(url.host))) return nil;
+    NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{NSHTTPCookieName: @"d", NSHTTPCookieValue: g_session[@"cookie"] ?: @"", NSHTTPCookieDomain: @".slack.com", NSHTTPCookiePath: @"/", NSHTTPCookieSecure: @"TRUE"}];
+    return [AVURLAsset URLAssetWithURL:url options:cookie && !local ? @{AVURLAssetHTTPCookiesKey: @[cookie]} : nil];
 }
 
 // Starts a request and returns its number. Every number has to go to `relay_wait` and then `relay_take`.

@@ -22,10 +22,19 @@ pub struct Prefs {
     last_channel: str = ""
     /// Sidebar sections that are folded.
     closed: Vec<str> = []
+    /// The sidebar is narrow, with pictures only.
     side_hidden: bool = false
+    /// Sections that show their quiet conversations too.
+    opened: Vec<str> = []
     drafts: Map<str, str> = Map.new()
-    recent_emoji: Vec<str> = []
     notifications_off: bool = false
+    notify_text: bool = true
+    notify_sound: bool = false
+    look: Look = .Dark
+    quiet: Quiet = .Slack
+    /// Rows left out at the top of the sidebar.
+    nav_hidden: Vec<str> = []
+    animate_emoji: bool = true
     /// The window's place, relative to `display`.
     x: f64 = 0.0
     y: f64 = 0.0

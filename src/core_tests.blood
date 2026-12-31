@@ -19,6 +19,7 @@ fn send(text: str) -> str { to_slack(text, [], fake()) }
 test "emoji names resolve, with tones and aliases" {
     assert emoji_for("tada") == "🎉"
     assert emoji_for("+1::skin-tone-3") == "👍🏼"
+    assert emoji_for("male-cook::skin-tone-3") == "👨🏼‍🍳" && toned("couple_with_heart", 9) == "couple_with_heart"
     assert emoji_for("face_with_rolling_eyes") == "🙄"
     assert emoji_for("party_blob") == ":party_blob:"
     assert emoji_for("simple_smile") == emoji_for("slightly_smiling_face")
@@ -223,4 +224,30 @@ test "names, sizes, times" {
     assert human_size(999) == "999 B" && human_size(2_500_000) == "2.5 MB"
     assert ts_num("1700000000.000100") > 1700000000.00009 && ts_num("pending-1") == 0.0
     assert avatar_color("U1") == 0x4A154B || avatar_color("U1") > 0
+}
+
+test "Activity counts leave direct messages out, and the Dock reactions too" {
+    let n = news_of(js(r#"{"activity_v2":{"at_user":2,"thread_v2":1,"message_reaction":3,"dm":4,"channel":5}}"#))
+    assert n.all == 6 && n.dock == 3
+}
+
+test "quick reactions are read only when I chose them" {
+    let v = js(r#"{"prefs":{"emoji_use":"{\"eyes\":2,\"tada\":9}","user_customized_quick_reactions_has_customized":true,"user_customized_quick_reactions_emoji_1":"top"}}"#)
+    assert settings_of(v).quick == ["top"] && settings_of(v).used == ["tada", "eyes"]
+}
+
+test "emoji written inside a status" {
+    assert status_words(":nargilio: Out sick") == "Out sick" && status_words("Lunch :pizza: soon") == "Lunch 🍕 soon" && status_words("10:30 call") == "10:30 call"
+}
+
+test "videos and pictures of links and layouts" {
+    provide { std.sys.Clock.Live } {
+        let d = fake()
+        let .Some(m) = d.message(js(r#"{"ts":"1700000000.000100","user":"U2","text":"x","blocks":[{"type":"image","image_url":"https://x.test/a.png"}],"attachments":[{"title":"Demo","blocks":[{"type":"video","video_url":"https://www.loom.com/embed/1","thumbnail_url":"https://x.test/t.png"}]},{"title":"Clip","thumb_url":"https://x.test/c.png","video_html":"<iframe src=\"https://video.test/embed/2?a=1&amp;b=2\"></iframe>"}],"files":[{"id":"F1","mimetype":"video/mp4","url_private":"https://files.slack.com/v.mov","mp4":"https://files.slack.com/v.mp4","thumb_video":"https://files.slack.com/v.png"}]}"#), "C1") else { assert false; return }
+        assert m.attachments.len() == 3
+        assert m.attachments[0].video == "https://www.loom.com/embed/1" && m.attachments[0].image.url == "https://x.test/t.png"
+        assert m.attachments[1].video == "https://video.test/embed/2?a=1&b=2" && m.attachments[1].image.url == "https://x.test/c.png"
+        assert m.attachments[2].color == NO_BAR && m.attachments[2].image.url == "https://x.test/a.png"
+        assert m.files[0].video == "https://files.slack.com/v.mp4" && m.files[0].thumb.ok() && m.files[0].full.ok()
+    }
 }

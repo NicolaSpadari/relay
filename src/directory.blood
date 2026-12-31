@@ -78,6 +78,17 @@ fn prefix_len(text: view str, name: view str) -> u64 {
     at
 }
 
+/// People also write emoji inside of their status: ours show as such, the workspace's would only show their name.
+fn status_words(text: str) -> str {
+    let out = ""
+    for w in emoji_shortcodes(text).split(" ") {
+        if w.len() > 2 && w.starts_with(":") && w.ends_with(":") { continue }
+        if out != "" { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
 fn photo_url(p: std.json.Value, a: str, b: str, c: str) -> str { first_of(jstr(p, a), jstr(p, b), jstr(p, c)) }
 
 /// Adds or refreshes a person; returns their id, or "" when `v` is not a user.
@@ -104,7 +115,7 @@ pub fn Dir.add_user(mut d: Dir, v: std.json.Value) -> str {
     }
     if v.get_view("profile") is .Some(p) {
         user.title = unescape(jstr(p, "title"))
-        user.status_text = unescape(jstr(p, "status_text"))
+        user.status_text = status_words(unescape(jstr(p, "status_text")))
         let e = jstr(p, "status_emoji")
         if e != "" { user.status_emoji = emoji_for(e.trim_matches(":")) }
         user.avatar = photo_url(p, "image_72", "image_48", "image_192")
@@ -194,6 +205,7 @@ pub fn Dir.message_at(d: Dir, v: std.json.Value, channel_id: str, id: str) -> Op
     if !known || is_bot {
         author = first_of(jstr(v, "username"), author, jstr2(v, "bot_profile", "name"))
         if v.get_view("icons") is .Some(i) { icon = photo_url(i, "image_72", "image_64", "image_48") }
+        if icon == "" { let e = jstr2(v, "icons", "emoji"); if e != "" { icon = emoji_for(e.trim_matches(":")) } }
         if icon == "" && v.get_view("bot_profile") is .Some(p) {
             if p.get_view("icons") is .Some(i) { icon = photo_url(i, "image_72", "image_64", "image_48") }
         }
@@ -222,6 +234,8 @@ pub fn Dir.message_at(d: Dir, v: std.json.Value, channel_id: str, id: str) -> Op
             if fs.at_view(i) is .Some(f) { if file_info(f) is .Some(x) { files.push(x.clone()) } }
         }
     }
+    let attachments = d.attachments(v)
+    if v.get_view("blocks") is .Some(b) { attachments.append_move(media_of(b)) }
     let edited = if v.get_view("edited") is .Some(e) { e.is_object() } else { false }
     .Some(Message {
         parent_id: if thread != id && subtype != "thread_broadcast" { thread } else { "" }
@@ -240,7 +254,7 @@ pub fn Dir.message_at(d: Dir, v: std.json.Value, channel_id: str, id: str) -> Op
         latest_reply: jstr(v, "latest_reply")
         reactions: d.reactions(v)
         files
-        attachments: d.attachments(v)
+        attachments
         huddle
         edited
         is_bot: is_bot || (!known && jstr(v, "bot_id") != "")
@@ -273,7 +287,16 @@ fn Dir.reactions(d: Dir, v: std.json.Value) -> Vec<Reaction> {
             let users = jstrs(r, "users")
             let kind = jstr(r, "name")
             if kind == "" { continue }
-            out.push(Reaction { kind, count: std.num.max(jnum(r, "count"), 1).to_u32(), mine: users.contains(d.me), users })
+            let count = std.num.max(jnum(r, "count"), 1).to_u32()
+            let mine = users.contains(d.me)
+            // One pill for all the tones of an emoji, in mine when I am there.
+            if out.find_index({ x => plain_name(x.kind) == plain_name(kind) }) is .Some(k) {
+                out[k].count += count
+                out[k].users.append_move(users)
+                if mine { out[k].mine = true; out[k].kind = kind }
+                continue
+            }
+            out.push(Reaction { kind, count, mine, users })
         }
     }
     out
@@ -294,7 +317,8 @@ pub fn file_info(f: std.json.Value) -> Option<FileInfo> {
     if mode == "tombstone" || mode == "hidden_by_limit" { return .None }
     let mime = jstr(f, "mimetype")
     let original = if mime.starts_with("image/") { image_dims(f, "url_private", "original_w", "original_h") } else { ImageRef {} }
-    let poster = if mime.starts_with("video/") { ImageRef { url: jstr(f, "thumb_video"), w: 640, h: 360 } } else { ImageRef {} }
+    let moving = mime.starts_with("video/")
+    let poster = if moving { ImageRef { url: jstr(f, "thumb_video"), w: or_num(jnum(f, "thumb_video_w"), 640), h: or_num(jnum(f, "thumb_video_h"), 360) } } else { ImageRef {} }
     .Some(FileInfo {
         id: jstr(f, "id")
         name: unescape(first_of(jstr(f, "title"), jstr(f, "name"), "file"))
@@ -306,14 +330,17 @@ pub fn file_info(f: std.json.Value) -> Option<FileInfo> {
             image_dims(f, "thumb_480", "thumb_480_w", "thumb_480_h")
             image_dims(f, "thumb_360", "thumb_360_w", "thumb_360_h")
             original.clone()
-            poster
+            poster.clone()
         ])
         full: first_image([
             image_dims(f, "thumb_1024", "thumb_1024_w", "thumb_1024_h")
             image_dims(f, "thumb_960", "thumb_960_w", "thumb_960_h")
             image_dims(f, "thumb_720", "thumb_720_w", "thumb_720_h")
             original
+            poster
         ])
+        // `mp4` is Slack's own copy, which plays from the start while it loads.
+        video: if moving { first_of(jstr(f, "mp4"), jstr(f, "url_private"), "") } else { "" }
         created: jnum(f, "created")
         user_id: jstr(f, "user")
     })
@@ -332,6 +359,28 @@ fn hex_color(s: str) -> u32 {
         n = (n & 0xFFFFF) * 16 + x.to_u32()
     }
     n
+}
+
+/// The page inside of `<iframe src="...">`.
+fn frame_source(html: str) -> str {
+    let from = (html.find("src=\"") ?? return "") + 5
+    let to = html.find_from("\"", from) ?? return ""
+    let url = unescape(html[from..to].clone())
+    if url.starts_with("//") { "https:$url" } else if url.starts_with("https://") { url } else { "" }
+}
+
+/// The pictures and videos of a layout.
+fn media_of(blocks: std.json.Value) -> Vec<Attachment> {
+    let out: Vec<Attachment> = []
+    for i in 0..blocks.len() {
+        let .Some(b) = blocks.at_view(i) else { break }
+        let kind = jstr(b, "type")
+        let video = if kind == "video" { jstr(b, "video_url") } else { "" }
+        let url = if kind == "video" { jstr(b, "thumbnail_url") } else if kind == "image" { first_of(jstr(b, "image_url"), jstr2(b, "slack_file", "url_private"), "") } else { "" }
+        if url == "" { continue }
+        out.push(Attachment { color: NO_BAR, image: ImageRef { url, w: or_num(jnum(b, "image_width"), 480), h: or_num(jnum(b, "image_height"), 270) }, video: if video.starts_with("https://") { video } else { "" }, title_url: jstr(b, "title_url") })
+    }
+    out
 }
 
 fn Dir.attachments(d: Dir, v: std.json.Value) -> Vec<Attachment> {
@@ -370,6 +419,10 @@ push_some(mut text, t) } }
         } else if jstr(a, "thumb_url") != "" {
             ImageRef { url: jstr(a, "thumb_url"), w: or_num(jnum(a, "thumb_width"), 160), h: or_num(jnum(a, "thumb_height"), 160) }
         } else { ImageRef {} }
+        let video = frame_source(jstr(a, "video_html"))
+        if a.get_view("blocks") is .Some(b) {
+            for x in media_of(b) { if !image.ok() || x.video != "" { image = x.image.clone(); video = x.video.clone(); break } }
+        }
         let one = Attachment {
             color: hex_color(jstr(a, "color"))
             service: jstr(a, "service_name")
@@ -378,6 +431,7 @@ push_some(mut text, t) } }
             title_url: if is_openable_url(url) { url } else { "" }
             text: std.text.join(text, "\n")
             image
+            video
         }
         if one.title == "" && one.text == "" && !one.image.ok() {
             one.text = to_ui(jstr(a, "fallback"), d)

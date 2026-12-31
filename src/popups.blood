@@ -3,7 +3,7 @@ namespace relay
 
 pub const NOTIFICATION_SETTINGS: str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.nicolaspadari.relay"
 
-const SHORTCUTS: [(str, str); 19] = [
+const SHORTCUTS: [(str, str); 20] = [
     ("⌘K", "Jump to a conversation or search")
     ("⌘N", "New message")
     ("⌥↑ / ⌥↓", "Previous / next conversation")
@@ -15,8 +15,9 @@ const SHORTCUTS: [(str, str); 19] = [
     ("⇧⌘L", "Browse channels")
     ("⇧⌘H", "Start or join a huddle")
     ("⇧⌘Y", "Set a status")
-    ("⌘\\", "Show or hide the sidebar")
+    ("⌘\\", "Narrow or widen the sidebar")
     ("⌘.", "Show or hide details")
+    ("⌘,", "Settings")
     ("⌘U", "Attach files")
     ("↑", "Edit your last message (empty box)")
     ("⌘B / ⌘I / ⇧⌘X", "Bold / italic / strikethrough")
@@ -25,22 +26,23 @@ const SHORTCUTS: [(str, str); 19] = [
     ("⇧esc", "Mark everything read")
 ]
 
-fn popup(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn popup(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     let viewer = a.popup is .Viewer { .. }
-    let shade = v.style(ui.Style { overlay: true, bg: .Some(rgba(0x08080C, if viewer { 0.9 } else { 0.5 })) })
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(rgba(0x08080C, if viewer { 0.9 } else if a.is_dark() { 0.5 } else { 0.25 })) })
     v.stack("popup", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
         // Fills the window, so a click outside the card closes it.
         v.rect("shade", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style {}) })
         v.on_click(.ClosePopup)
         if a.popup is .Viewer { file } { view_file(a, t, mut v, file); return }
+        if a.popup is .Settings(page) { settings_panel(a, t, mut v, page); return }
         let w: f32 = match a.popup {
-            .Switcher => 620.0, .NewMessage | .Topic => 520.0, .Emoji { .. } => 392.0, .MessageMenu { .. } | .ChannelMenu { .. } => 280.0
+            .Switcher => 620.0, .NewMessage | .Topic => 520.0, .Emoji { .. } => 392.0, .MessageMenu { .. } | .ChannelMenu { .. } | .Days(_) => 280.0
             .NewChannel | .Status => 460.0, .Shortcuts => 560.0, .ConfirmDelete { .. } | .ConfirmLeave { .. } => 420.0, _ => 340.0
         }
         let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(t.border), shadow_blur: 24.0, shadow_alpha: 0.4 })
         // Menus open at the pointer, kept inside the window; everything else opens centred.
-        let menu = a.popup is .MessageMenu { .. } | .ChannelMenu { .. } && a.menu_x > 0.0
-        let tall: f32 = if a.popup is .MessageMenu { .. } { 328.0 } else { 208.0 }
+        let menu = a.popup is .MessageMenu { .. } | .ChannelMenu { .. } | .Days(_) | .Links && a.menu_x > 0.0
+        let tall: f32 = if a.popup is .MessageMenu { .. } { 328.0 } else if a.popup is .Days(_) { 316.0 } else { 208.0 }
         let pad = if menu { ui.Insets { left: std.num.max(std.num.min(a.menu_x, a.w - w - 8.0), 8.0), top: std.num.max(std.num.min(a.menu_y, a.h - tall - 8.0), 8.0), right: 0.0, bottom: 0.0 } }
             else { ui.Insets { left: 0.0, top: 84.0, right: 0.0, bottom: 0.0 } }
         v.col("at", ui.Box { w: .Fill, h: .Fill, align: if menu { .Start } else { .Center }, pad }) { mut v =>
@@ -54,41 +56,45 @@ fn popup(a: App, t: Theme, mut v: ui.View<Msg>) {
 
 fn head(t: Theme, mut v: ui.View<Msg>, title: str) { say(mut v, "title", title, 14.0, SEMI, t.text) }
 
-fn field(a: App, t: Theme, mut v: ui.View<Msg>, hint: str, w: f32) {
+fn field(a: App, t: Theme, mut v: ui.View<Msg>, hint: str, w: f32) needs { Mac } {
     let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.bg), border_w: 1.0, border: .Some(t.strong) })
     v.col("field", ui.Box { pad: ui.Insets.xy(12.0, 8.0), style: st }) { mut v => text_area(a, t, mut v, .Field, a.field, hint, w - 26.0, 1) }
 }
 
-fn pick_row(t: Theme, mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+fn pick_row(t: Theme, mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg, body: |mut ui.View<Msg>| -> ()) needs { Mac } {
     let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(ACCENT_FILL)) } else { .None }, hover_bg: .Some(if on { rgb(ACCENT_FILL) } else { t.hover }) })
     v.row(key, ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
         v.on_click(msg)
+        hot(mut v, v.scope_id())
         body(mut v)
     }
 }
 
-fn menu_row(t: Theme, mut v: ui.View<Msg>, icon: str, label: str, item: MenuItem) {
+fn menu_row(t: Theme, mut v: ui.View<Msg>, icon: str, label: str, item: MenuItem) needs { Mac } {
     let danger = item == .Delete || item == .Leave
-    let ink = if danger { rgb(RED) } else { t.text }
+    let ink = if danger { t.bad } else { t.text }
     let st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(t.hover) })
     v.row(label, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         v.on_click(.Menu(item))
+        hot(mut v, v.scope_id())
         sym(mut v, "i", icon, 18.0, 12.0, ink)
         say(mut v, "l", label, 14.0, REG, ink)
     }
 }
 
-fn link_row(t: Theme, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) {
+fn link_row(t: Theme, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Mac } {
     v.row(key, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(t.hover) }) }) { mut v =>
         v.on_click(msg)
+        hot(mut v, v.scope_id())
         sym(mut v, "i", icon, 20.0, 12.0, t.muted)
         say(mut v, "l", label, 13.0, REG, t.text)
     }
 }
 
-fn team_row(t: Theme, mut v: ui.View<Msg>, x: Team) {
+fn team_row(t: Theme, mut v: ui.View<Msg>, x: Team) needs { Mac } {
     v.row(x.id, ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: side_style(t, mut v, x.active, 1.0) }) { mut v =>
         v.on_click(if x.active { Msg.ClosePopup } else { Msg.Switch(x.id.clone()) })
+        hot(mut v, v.scope_id())
         v.col("i", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(rgb(avatar_color(x.id))) }) }) { mut v => say(mut v, "n", initials(x.name), 10.0, SEMI, rgb(WHITE)) }
         v.col("t", ui.Box { w: .Fill }) { mut v =>
             say(mut v, "n", x.name, 13.0, MED, t.text)
@@ -98,8 +104,9 @@ fn team_row(t: Theme, mut v: ui.View<Msg>, x: Team) {
     }
 }
 
-fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
+fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) needs { Mac } {
     match a.popup {
+        .Days(day) => calendar(a, t, mut v, day)
         .Switcher => {
             field(a, t, mut v, "Search messages, or jump to a channel or person", w)
             let jumps = a.jumps()
@@ -112,6 +119,7 @@ fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
                     for id in a.picked {
                         v.row(id, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(t.soft) }) }) { mut v =>
                             v.on_click(.Unpick(id.clone()))
+                            hot(mut v, v.scope_id())
                             say(mut v, "n", a.user_name(id), 13.0, REG, t.text)
                             sym(mut v, "x", "xmark", 12.0, 8.0, t.muted)
                         }
@@ -128,6 +136,19 @@ fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
             }
         }
         .Emoji { .. } => emoji_picker(a, t, mut v, w)
+        .Links => {
+            head(t, mut v, "Pinned links")
+            v.col("menu", ui.Box {}) { mut v =>
+                if a.bookmarks.get_view_str(a.active) is .Some(list) {
+                    for k in 0..list.len() {
+                        pick_row(t, mut v, "l$k", false, .Link(list[k].url.clone())) { mut v =>
+                            if list[k].emoji == "" { sym(mut v, "i", "link", 18.0, 11.0, t.muted) } else { emoji(a, mut v, "e", list[k].emoji, 14.0, t.text) }
+                            line(a, mut v, "t", list[k].title, 13.0, REG, t.text, w - 60.0)
+                        }
+                    }
+                }
+            }
+        }
         .MessageMenu { ts, thread } => {
             let mine = if a.message(ts) is .Some(m) { m.user_id == a.me && m.huddle is .None } else { false }
             let pinned = a.pins.any { h => h.message.id == ts }
@@ -150,13 +171,16 @@ fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
         }
         .ChannelMenu { id } => {
             let dm = if a.find(id) is .Some(i) { a.chans[i].kind.is_dm() } else { false }
+            let inside = !a.is_preview(id)
             v.col("menu", ui.Box {}) { mut v =>
-                menu_row(t, mut v, "star", if a.is_starred(id) { "Remove star" } else { "Star" }, .Star)
-                menu_row(t, mut v, "bell.slash", if a.is_muted(id) { "Unmute" } else { "Mute" }, .Mute)
-                menu_row(t, mut v, "headphones", "Start or join huddle", .Huddle)
+                if inside {
+                    menu_row(t, mut v, "star", if a.is_starred(id) { "Remove star" } else { "Star" }, .Star)
+                    menu_row(t, mut v, "bell.slash", if a.is_muted(id) { "Unmute" } else { "Mute" }, .Mute)
+                    menu_row(t, mut v, "headphones", "Start or join huddle", .Huddle)
+                }
                 menu_row(t, mut v, "link", "Copy link", .CopyChannel)
                 menu_row(t, mut v, "arrow.up.right.square", "Open in Slack", .OpenChannel)
-                if !dm { menu_row(t, mut v, "trash", "Leave channel…", .Leave) }
+                if !dm && inside { menu_row(t, mut v, "trash", "Leave channel…", .Leave) }
             }
         }
         .Me => me_card(a, t, mut v)
@@ -217,7 +241,7 @@ fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
         }
         .ConfirmDelete { .. } => confirm(t, mut v, "Delete message?", "This cannot be undone.", "Delete")
         .ConfirmLeave { id } => confirm(t, mut v, "Leave #${a.chan_name(id)}?", "You stop getting its messages. Private channels need an invitation to rejoin.", "Leave")
-        .Viewer { .. } | .None => {}
+        .Viewer { .. } | .Settings(_) | .None => {}
     }
 }
 
@@ -230,7 +254,7 @@ fn key_row(t: Theme, mut v: ui.View<Msg>, k: str, what: str) {
     }
 }
 
-fn confirm(t: Theme, mut v: ui.View<Msg>, title: str, note: str, yes: str) {
+fn confirm(t: Theme, mut v: ui.View<Msg>, title: str, note: str, yes: str) needs { Mac } {
     head(t, mut v, title)
     v.text_box("note", note, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, REG), color: .Some(t.dim) }))
     v.row("foot", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
@@ -239,7 +263,7 @@ fn confirm(t: Theme, mut v: ui.View<Msg>, title: str, note: str, yes: str) {
     }
 }
 
-fn jump_row(a: App, t: Theme, mut v: ui.View<Msg>, k: u64, kind: u8, id: str) {
+fn jump_row(a: App, t: Theme, mut v: ui.View<Msg>, k: u64, kind: u8, id: str) needs { Mac } {
     let on = k == a.pick
     let ink = if on { rgb(WHITE) } else { t.text }
     let faint = if on { rgb(WHITE) } else { t.muted }
@@ -261,7 +285,8 @@ fn jump_row(a: App, t: Theme, mut v: ui.View<Msg>, k: u64, kind: u8, id: str) {
     }
 }
 
-fn emoji_row(a: App, t: Theme, mut v: ui.View<Msg>, r: u64) {
+/// `over` becomes the one under the pointer.
+fn emoji_row(a: App, t: Theme, mut v: ui.View<Msg>, r: u64, mut over: u64) needs { Mac } {
     v.row("r", ui.Box { h: .Fixed(40.0) }) { mut v =>
         for c in 0..EMOJI_COLS {
             let ix = r * EMOJI_COLS + c
@@ -269,22 +294,94 @@ fn emoji_row(a: App, t: Theme, mut v: ui.View<Msg>, r: u64) {
             let st = v.style(ui.Style { radius: 8.0, bg: if ix == a.pick { .Some(t.hover) } else { .None }, hover_bg: .Some(t.hover) })
             v.col_ix(c, ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: st }) { mut v =>
                 v.on_click(.PickEmoji(a.emoji_items[ix].clone()))
-                emoji(a, mut v, "e", emoji_for(a.emoji_items[ix]), 22.0, t.text)
+                hot(mut v, v.scope_id())
+                if v.hover_within(v.scope_id()) { over = ix }
+                emoji(a, mut v, "e", emoji_for(toned(a.emoji_items[ix], a.settings.tone)), 22.0, t.text)
             }
         }
     }
 }
 
-fn emoji_picker(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
-    field(a, t, mut v, "Search emoji", w)
-    let rows = (a.emoji_items.len() + EMOJI_COLS - 1) / EMOJI_COLS
-    long_list(a, mut v, "grid", EMOJI_LIST, rows, 40.0, 320.0) { mut v, r =>
-        emoji_row(a, t, mut v, r)
+/// A month; only the days there is something to see of can be chosen.
+fn calendar(a: App, t: Theme, mut v: ui.View<Msg>, from: i64) needs { Mac } {
+    let d = std.time.civil_from_days(a.month)
+    let first = a.month - d.day.to_i64() + 1
+    let n = std.time.days_in_month(d.year, d.month).to_i64()
+    let (oldest, today) = a.days()
+    v.row("head", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+        if first > oldest { icon_btn(mut v, "back", "chevron.left", "Previous month", 28.0, 12.0, t.dim, t.hover, .Month(false)) } else { gap(mut v, "g", 28.0, 1.0) }
+        v.row("m", ui.Box { w: .Fill, justify: .Center }) { mut v => say(mut v, "l", "${std.time.month_long(d.month)} ${d.year}", 13.0, SEMI, t.text) }
+        if first + n <= today { icon_btn(mut v, "next", "chevron.right", "Next month", 28.0, 12.0, t.dim, t.hover, .Month(true)) } else { gap(mut v, "h", 28.0, 1.0) }
     }
-    say(mut v, "name", if a.pick < a.emoji_items.len() { ":${a.emoji_items[a.pick]}:" } else { "No emoji found" }, 12.0, REG, t.muted)
+    v.row("names", ui.Box { h: .Fixed(16.0) }) { mut v =>
+        for name in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] { v.row(name, ui.Box { w: .Fixed(36.0), justify: .Center }) { mut v => say(mut v, "l", name, 11.0, REG, t.faint) } }
+    }
+    v.col("weeks", ui.Box { h: .Fixed(192.0) }) { mut v =>
+        // 1970 began on a Thursday; weeks begin on Monday.
+        let day = first - (first + 3) % 7
+        for w in 0..6u64 {
+            v.row_ix(w, ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+                for k in 0..7u64 {
+                    let at = day + (w * 7 + k).to_i64()
+                    if at < first || at >= first + n { gap(mut v, "x$k", 36.0, 1.0); continue }
+                    let can = at >= oldest && at <= today
+                    let st = v.style(ui.Style { radius: 8.0, bg: if at == from { .Some(rgb(ACCENT_FILL)) } else { .None }, hover_bg: if can && at != from { .Some(t.hover) } else { .None }, border_w: if at == today { 1.0 } else { 0.0 }, border: .Some(t.border) })
+                    v.col("d$k", ui.Box { w: .Fixed(36.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                        if can { v.on_click(.Day(at)); hot(mut v, v.scope_id()) }
+                        say(mut v, "l", "${at - first + 1}", 13.0, if at == today { SEMI } else { REG }, if at == from { rgb(WHITE) } else if can { t.text } else { t.faint.with_alpha(0.45) })
+                    }
+                }
+            }
+        }
+    }
+    let i = a.find(a.active) ?? return
+    if a.chans[i].limited { say(mut v, "limit", "Slack's free plan only shows the last $FREE_DAYS days", 11.0, REG, t.muted) }
 }
 
-fn me_card(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn emoji_tab(a: App, t: Theme, mut v: ui.View<Msg>, key: str, label: str, n: u64, own: bool) needs { Mac } {
+    let on = a.emoji_own == own
+    let st = v.style(ui.Style { radius: 7.0, bg: if on { .Some(t.soft) } else { .None }, hover_bg: .Some(if on { t.soft } else { t.hover }) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(.EmojiTab(own))
+        hot(mut v, v.scope_id())
+        say(mut v, "l", label, 13.0, if on { MED } else { REG }, if on { t.text } else { t.dim })
+        say(mut v, "n", "$n", 11.0, REG, t.faint)
+    }
+}
+
+/// The skin of the hands and people I send.
+fn tones(a: App, t: Theme, mut v: ui.View<Msg>, side: f32) needs { Mac } {
+    v.row("tones", ui.Box { w: .Hug, h: .Fixed(side), gap: 2.0 }) { mut v =>
+        for n in [0u32, 2, 3, 4, 5, 6] {
+            let on = a.settings.tone == n
+            v.col("t$n", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: if on { .Some(t.soft) } else { .None }, border_w: 1.0, border: .Some(if on { t.strong } else { rgba(0, 0.0) }), hover_bg: .Some(t.hover) }) }) { mut v =>
+                v.on_click(.Set(.Tone(n)))
+                hot(mut v, v.scope_id())
+                emoji(a, mut v, "e", emoji_for(toned("hand", n)), side * 0.58, t.text)
+            }
+        }
+    }
+}
+
+fn emoji_picker(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) needs { Mac } {
+    field(a, t, mut v, "Search emoji", w)
+    v.row("tabs", ui.Box { gap: 4.0 }) { mut v =>
+        emoji_tab(a, t, mut v, "all", "Emoji", a.emoji_found[0], false)
+        emoji_tab(a, t, mut v, "own", a.space.name, a.emoji_found[1], true)
+    }
+    let rows = (a.emoji_items.len() + EMOJI_COLS - 1) / EMOJI_COLS
+    let over = a.pick
+    long_list(a, mut v, "grid", EMOJI_LIST, rows, 40.0, 320.0) { mut v, r =>
+        emoji_row(a, t, mut v, r, mut over)
+    }
+    v.row("foot", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+        say(mut v, "name", if over < a.emoji_items.len() { ":${a.emoji_items[over]}:" } else { "No emoji found" }, 12.0, REG, t.muted)
+        v.space()
+        if !a.emoji_own { tones(a, t, mut v, 24.0) }
+    }
+}
+
+fn me_card(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     let .Some(u) = a.users.get_view_str(a.me) else { return }
     v.row("me", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
         avatar(a, mut v, "a", a.me, 44.0)
@@ -302,16 +399,29 @@ fn me_card(a: App, t: Theme, mut v: ui.View<Msg>) {
     }
     if a.denied { button(t, mut v, "allow", "macOS is blocking notifications. Allow them", 0, .Fill, .OpenUrl(NOTIFICATION_SETTINGS)) }
     button(t, mut v, "quiet", if a.prefs.notifications_off { "Turn on notifications on this Mac" } else { "Turn off notifications on this Mac" }, 0, .Fill, .Quiet)
+    button(t, mut v, "settings", "Settings…", 0, .Fill, .Pop(.Settings(.Status)))
     button(t, mut v, "profile", "View profile", 0, .Fill, .Profile(a.me.clone()))
 }
 
-fn view_file(a: App, t: Theme, mut v: ui.View<Msg>, f: FileInfo) {
-    let (w, h) = fit_size(f.full, a.w - 120.0, a.h - 160.0)
+/// The name and the buttons under what the viewer shows, with the space between.
+const VIEWER_BAR: f32 = 44.0
+
+fn App.viewer_size(a: App, f: FileInfo) -> (f32, f32) {
+    let (w, h) = (a.w - 120.0, a.h - 160.0)
+    if f.video == "" { return fit_size(f.full, w, h) }
+    // Videos fill the room there is, whatever the size of their picture.
+    let shape = if f.full.ok() { f.full.w.to_f32() / f.full.h.to_f32() } else { 16.0 / 9.0 }
+    if w / shape <= h { (w, w / shape) } else { (h * shape, h) }
+}
+
+fn view_file(a: App, t: Theme, mut v: ui.View<Msg>, f: FileInfo) needs { Mac } {
+    let (w, h) = a.viewer_size(f)
     v.col("viewer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
-        image_box(a, t, mut v, "img", f.full.url, w, h, .None)
+        if f.video == "" { image_box(a, t, mut v, "img", f.full.url, w, h, .None) }
+        else { v.col("video", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(0)) }) }) { mut v => ui.kit.spinner(mut v, "wait", 24.0, rgb(WHITE)) } }
         v.row("bar", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             line(a, mut v, "n", f.name, 14.0, REG, rgb(WHITE), 480.0)
-            icon_btn(mut v, "save", "arrow.down.circle", "Download", 32.0, 16.0, rgb(WHITE), rgba(WHITE, 0.13), .Download(f.clone()))
+            if f.download_url != "" { icon_btn(mut v, "save", "arrow.down.circle", "Download", 32.0, 16.0, rgb(WHITE), rgba(WHITE, 0.13), .Download(f.clone())) }
             icon_btn(mut v, "open", "arrow.up.right.square", "Open in browser", 32.0, 16.0, rgb(WHITE), rgba(WHITE, 0.13), .OpenUrl(f.permalink.clone()))
             icon_btn(mut v, "x", "xmark", "Close", 32.0, 14.0, rgb(WHITE), rgba(WHITE, 0.13), .ClosePopup)
         }

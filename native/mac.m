@@ -1,19 +1,22 @@
 // What Blood's window toolkit does not offer on the Mac: right clicks, dropped files, the window's
 // place on screen, and hiding instead of quitting when the window is closed.
 #import <AppKit/AppKit.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <time.h>
 
-enum { EV_RIGHT = 1, EV_DROP = 2, EV_DRAG_IN = 3, EV_DRAG_OUT = 4 };
+enum { EV_RIGHT = 1, EV_DROP = 2, EV_DRAG_IN = 3, EV_DRAG_OUT = 4, EV_SETTINGS = 5, EV_ABOUT = 6 };
 
 static NSMutableArray<NSDictionary *> *g_events; // main thread only
 static _Atomic uint64_t g_woken; // when the window was last woken
 static __weak NSWindow *g_window;
 static atomic_bool g_denied;
+static atomic_bool g_allowed;
+static NSString *g_hint, *g_next_hint, *g_peek, *g_next_peek;
 
 static void wake_window(void) {
     @autoreleasepool {
@@ -94,10 +97,102 @@ static BOOL should_close(id self, SEL _cmd, NSWindow *w) {
     return NO;
 }
 
+@interface RelayMenu : NSObject
+@end
+@implementation RelayMenu
+- (void)choose:(NSMenuItem *)item {
+    [g_events addObject:@{@"k": @(item.tag), @"x": @0, @"y": @0, @"p": @[]}];
+    wake_window();
+}
+@end
+
+// Our items at the top of the app's own menu.
+static void add_menu(void) {
+    static RelayMenu *owner;
+    NSMenu *menu = [NSApp.mainMenu itemAtIndex:0].submenu;
+    if (owner || !menu) return;
+    owner = [RelayMenu new];
+    NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About Relay" action:@selector(choose:) keyEquivalent:@""];
+    NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(choose:) keyEquivalent:@","];
+    about.tag = EV_ABOUT;
+    settings.tag = EV_SETTINGS;
+    about.target = settings.target = owner;
+    NSArray *items = @[about, NSMenuItem.separatorItem, settings, NSMenuItem.separatorItem];
+    for (NSUInteger i = 0; i < items.count; i++) [menu insertItem:items[i] atIndex:(NSInteger)i];
+}
+
+int32_t relay_mac_dark(void) {
+    @autoreleasepool {
+        // The app's own appearance may be set by hand, so this asks for the one of the Mac.
+        return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"] ? 1 : 0;
+    }
+}
+
+void relay_mac_sound(void) { @autoreleasepool { [[NSSound soundNamed:@"Ping"] play]; } }
+
+uint64_t relay_mac_version(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *d = [NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] dataUsingEncoding:NSUTF8StringEncoding];
+        if (d.length > cap) return 0;
+        [d getBytes:out length:d.length];
+        return d.length;
+    }
+}
+
+void relay_mac_about(const uint8_t *version, size_t version_len, const uint8_t *about, size_t about_len) {
+    @autoreleasepool {
+        NSString *said = [[NSString alloc] initWithBytes:version length:version_len encoding:NSUTF8StringEncoding];
+        NSString *words = [[NSString alloc] initWithBytes:about length:about_len encoding:NSUTF8StringEncoding];
+        [NSApp activateIgnoringOtherApps:YES];
+        [NSApp orderFrontStandardAboutPanelWithOptions:@{
+            NSAboutPanelOptionApplicationName: @"Relay",
+            NSAboutPanelOptionApplicationVersion: said,
+            NSAboutPanelOptionVersion: @"",
+            NSAboutPanelOptionCredits: [[NSAttributedString alloc] initWithString:words attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:11], NSForegroundColorAttributeName: NSColor.secondaryLabelColor}],
+        }];
+    }
+}
+
+void relay_mac_icon(uint32_t side, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        if (cap < (size_t)side * side * 4) return;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:side pixelsHigh:side bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:side * 4 bitsPerPixel:32];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [NSApp.applicationIconImage drawInRect:NSMakeRect(0, 0, side, side)];
+        [NSGraphicsContext.currentContext flushGraphics];
+        for (size_t i = 0; i < (size_t)side * side; i++) {
+            const uint8_t *p = rep.bitmapData + i * 4;
+            for (int c = 0; c < 3; c++) out[i * 4 + c] = p[3] ? (uint8_t)MIN(255, p[c] * 255 / p[3]) : 0;
+            out[i * 4 + 3] = p[3];
+        }
+    }
+}
+
 static NSView *drawing_view(NSView *v) {
     if ([NSStringFromClass(v.class) isEqualToString:@"UiMetalView"]) return v;
     for (NSView *s in v.subviews) { NSView *hit = drawing_view(s); if (hit) return hit; }
     return nil;
+}
+
+static void read_permission(void) {
+    [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) {
+        BOOL allowed = s.authorizationStatus == UNAuthorizationStatusAuthorized || s.authorizationStatus == UNAuthorizationStatusProvisional;
+        atomic_store(&g_denied, s.authorizationStatus == UNAuthorizationStatusDenied);
+        atomic_store(&g_allowed, allowed);
+        relay_mac_wake(0);
+    }];
+}
+
+// macOS keeps the notifications of the app in front to itself unless its delegate asks for them, and the toolkit's does
+// not. Relay already leaves out what is on screen. Added before the delegate is in use, because macOS looks only then.
+static void present(id self, SEL _cmd, UNUserNotificationCenter *center, UNNotification *note, void (^done)(UNNotificationPresentationOptions)) {
+    (void)self; (void)_cmd; (void)center; (void)note;
+    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+
+__attribute__((constructor)) static void show_in_front(void) {
+    Class c = objc_getClass("BloodDesktopNotifDelegate");
+    if (c) class_addMethod(c, @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:), (IMP)present, "v@:@@@?");
 }
 
 // Returns 1 once the window is found and set up. Call from the main thread after it opens.
@@ -109,6 +204,7 @@ int32_t relay_mac_attach(void) {
             if (!view) continue;
             g_events = [NSMutableArray array];
             g_window = w;
+            add_menu();
             Class c = view.class;
             class_replaceMethod(c, @selector(rightMouseDown:), (IMP)right_down, "v@:@");
             class_replaceMethod(c, @selector(draggingEntered:), (IMP)drag_in, "Q@:@");
@@ -121,15 +217,20 @@ int32_t relay_mac_attach(void) {
             [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
             if (w.delegate) class_replaceMethod([(NSObject *)w.delegate class], @selector(windowShouldClose:), (IMP)should_close, "c@:@");
             if (NSBundle.mainBundle.bundleIdentifier) {
-                [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) {
-                    atomic_store(&g_denied, s.authorizationStatus == UNAuthorizationStatusDenied);
-                }];
+                // Asked at once: the first message would otherwise be lost to the question, and the Dock shows no number without it.
+                [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound
+                                                                                  completionHandler:^(BOOL granted, NSError *error) { (void)granted; (void)error; read_permission(); }];
+                // It can change in System Settings while the app runs.
+                [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+                                                            usingBlock:^(NSNotification *n) { (void)n; read_permission(); }];
             }
             return 1;
         }
         return 0;
     }
 }
+
+NSView *relay_mac_canvas(void) { return g_window.contentView ? drawing_view(g_window.contentView) : nil; }
 
 // Takes the oldest event. Paths are separated by newlines. Returns its kind, or 0 for none.
 int32_t relay_mac_next(double *x, double *y, uint8_t *buf, size_t cap, uint64_t *len) {
@@ -191,6 +292,78 @@ int32_t relay_mac_visible(void) {
     return !w || (w.occlusionState & NSWindowOcclusionStateVisible) ? 1 : 0;
 }
 
+static int32_t g_pointing, g_next_pointing;
+void relay_mac_point(int32_t on) { g_next_pointing = on; }
+void relay_mac_drawn(void) { g_pointing = g_next_pointing; g_hint = g_next_hint; g_peek = g_next_peek; }
+int32_t relay_mac_pointing(void) { return g_pointing; }
+
+int32_t relay_mac_notifications_allowed(void) { return atomic_load(&g_allowed) ? 1 : 0; }
+
+void relay_mac_hint(const uint8_t *s, size_t n) { g_next_hint = n ? [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] : nil; }
+
+void relay_mac_peek(const uint8_t *s, size_t n) { g_next_peek = n ? [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] : nil; }
+
+// Who the last drawing found under the pointer, and where that is.
+uint64_t relay_mac_peeked(uint8_t *out, size_t cap, double *x, double *y) {
+    @autoreleasepool {
+        NSData *d = [g_peek dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d || d.length > cap) return 0;
+        NSPoint p = g_window.mouseLocationOutsideOfEventStream;
+        *x = p.x; *y = g_window.contentView.bounds.size.height - p.y;
+        memcpy(out, d.bytes, d.length);
+        return d.length;
+    }
+}
+
+// The Mac's own tooltip: it is never cut by the edges of what it belongs to.
+void relay_mac_show_hint(void) {
+    @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSInitialToolTipDelay": @250}]; });
+        NSView *view = g_window ? drawing_view(g_window.contentView) : nil;
+        if (view && view.toolTip != g_hint && ![view.toolTip isEqualToString:g_hint]) view.toolTip = g_hint;
+    }
+}
+
+// The caret, over the drawing: the system fades it by itself. Whole for half a second after each call, then out and in
+// every half second.
+void relay_mac_caret(double x, double y, double w, double h, int32_t dark) {
+    @autoreleasepool {
+        static CALayer *caret;
+        NSView *root = g_window.contentView;
+        if (!root.layer) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!caret) {
+            caret = [CALayer layer];
+            caret.zPosition = 999;
+            [root.layer addSublayer:caret];
+        }
+        [caret removeAnimationForKey:@"fade"];
+        caret.hidden = w <= 0;
+        if (w > 0) {
+            // Between two pixels it would be a blur.
+            double px = g_window.backingScaleFactor;
+            x = floor(x * px) / px; w = round(w * px) / px;
+            y = round(y * px) / px;
+            caret.frame = CGRectMake(x, root.layer.geometryFlipped || root.isFlipped ? y : root.bounds.size.height - y - h, w, h);
+            caret.backgroundColor = [NSColor colorWithSRGBRed:dark ? 0.925 : 0.11 green:dark ? 0.925 : 0.11 blue:dark ? 0.945 : 0.13 alpha:1].CGColor;
+            double fade = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 0.001 : 0.2;
+            CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut], *flat = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+            CAKeyframeAnimation *go = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+            go.values = @[@1, @0, @0, @1, @1];
+            go.keyTimes = @[@0, @(fade), @0.5, @(0.5 + fade), @1];
+            go.timingFunctions = @[ease, flat, ease, flat];
+            go.duration = 1;
+            go.repeatCount = HUGE_VALF;
+            go.removedOnCompletion = NO;
+            go.beginTime = CACurrentMediaTime() + 0.5;
+            [caret addAnimation:go forKey:@"fade"];
+        }
+        [CATransaction commit];
+    }
+}
+
 int32_t relay_mac_notifications_denied(void) { return atomic_load(&g_denied) ? 1 : 0; }
 
 void relay_mac_activate(void) { [NSApp activateIgnoringOtherApps:YES]; [g_window makeKeyAndOrderFront:nil]; }
@@ -227,4 +400,19 @@ void relay_mac_test_right(double x, double y) {
                                                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber
                                                  context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
     }
+}
+
+// The file of the system's italic opens at the size of titles, thin and tight, and its weight can't be chosen. The system's
+// own descriptors follow the size and the weight, so the toolkit gets those for the two names `main.blood` asks for.
+CFArrayRef CTFontManagerCreateFontDescriptorsFromURL(CFURLRef url) {
+    static CFArrayRef (*real)(CFURLRef);
+    if (!real) real = (CFArrayRef (*)(CFURLRef))dlsym(RTLD_NEXT, "CTFontManagerCreateFontDescriptorsFromURL");
+    NSString *name = ((__bridge NSURL *)url).path;
+    BOOL bold = [name isEqualToString:@"/system/bold-italic"];
+    if (bold || [name isEqualToString:@"/system/italic"]) {
+        NSFont *plain = [NSFont systemFontOfSize:14 weight:bold ? NSFontWeightBold : NSFontWeightRegular];
+        NSFontDescriptor *italic = [plain.fontDescriptor fontDescriptorWithSymbolicTraits:NSFontDescriptorTraitItalic | (bold ? NSFontDescriptorTraitBold : 0)];
+        return italic ? CFBridgingRetain(@[italic]) : NULL;
+    }
+    return real ? real(url) : NULL;
 }

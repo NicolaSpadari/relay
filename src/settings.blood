@@ -1,0 +1,251 @@
+/// How I like the app on this Mac, and the panel where that is chosen.
+namespace relay
+
+pub const BLOOD: str = "0.0.28"
+
+@derive(Copy, Eq, std.Json)
+pub enum Look { System, Dark, Light }
+
+/// Which quiet conversations the sidebar puts away.
+@derive(Copy, Eq, std.Json)
+pub enum Quiet { Slack, Show, Month }
+
+@derive(Copy, Eq)
+pub enum Page { Status, Notifications, Appearance, Sidebar, Account, About }
+
+pub enum Setting {
+    Look(Look)
+    Notify(bool)
+    Preview(bool)
+    Sound(bool)
+    Animate(bool)
+    /// See `Settings.tone`. Kept by Slack, for all my devices.
+    Tone(u32)
+    Quiet(Quiet)
+    Nav { row: str, on: bool }
+}
+
+/// The rows at the top of the sidebar that can be left out.
+pub const NAV: [(str, str); 5] = [("threads", "Threads"), ("activity", "Activity"), ("later", "Later"), ("files", "Files"), ("browse", "Browse channels")]
+
+const PAGES: [(Page, str, str); 6] = [
+    (Page.Status, "Status", "face.smiling")
+    (Page.Notifications, "Notifications", "bell")
+    (Page.Appearance, "Appearance", "circle.lefthalf.filled")
+    (Page.Sidebar, "Sidebar", "sidebar.left")
+    (Page.Account, "Account", "person.crop.circle")
+    (Page.About, "About", "info.circle")
+]
+
+pub fn App.is_dark(a: App) -> bool { a.prefs.look == .Dark || (a.prefs.look == .System && a.mac_dark) }
+
+pub fn App.shows(a: App, row: str) -> bool { !a.prefs.nav_hidden.contains(row) }
+
+/// The rule for quiet conversations, by its name in Slack.
+pub fn App.hides(a: App) -> str {
+    match a.prefs.quiet { .Slack => a.settings.hides.clone(), .Show => "", .Month => "hide_inactive_channels" }
+}
+
+pub fn App.set(mut a: App, move s: Setting) {
+    match move s {
+        .Look(x) => a.prefs.look = x
+        .Notify(on) => a.prefs.notifications_off = !on
+        .Preview(on) => a.prefs.notify_text = on
+        .Sound(on) => a.prefs.notify_sound = on
+        .Animate(on) => a.prefs.animate_emoji = on
+        .Tone(n) => { a.settings.tone = n; a.out.push(.SetTone(n)); return }
+        .Quiet(x) => a.prefs.quiet = x
+        .Nav { row, on } => {
+            a.prefs.nav_hidden.retain { x => x != row }
+            if !on { a.prefs.nav_hidden.push(row) }
+        }
+    }
+    a.fx.push(.SavePrefs)
+}
+
+// -- The panel --------------------------------------------------------------------------------
+
+const PANEL_W: f32 = 760.0
+const PANEL_H: f32 = 540.0
+
+fn settings_panel(a: App, t: Theme, mut v: ui.View<Msg>, page: Page) needs { Mac } {
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(t.panel), border_w: 1.0, border: .Some(t.border), shadow_blur: 24.0, shadow_alpha: 0.4, clip_children: true })
+    v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.row("card", ui.Box { w: .Fixed(std.num.min(PANEL_W, a.w - 32.0)), h: .Fixed(std.num.min(PANEL_H, a.h - 32.0)), style: st }) { mut v =>
+            v.on_click(.FocusBox(a.focus))
+            v.col("pages", ui.Box { w: .Fixed(190.0), h: .Fill, gap: 2.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(t.side) }) }) { mut v =>
+                v.row("title", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "t", "Settings", 15.0, SEMI, t.text) }
+                for p in PAGES {
+                    let on = p.0 == page
+                    v.row(p.1, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: side_style(t, mut v, on, 1.0) }) { mut v =>
+                        v.on_click(.Pop(.Settings(p.0)))
+                        hot(mut v, v.scope_id())
+                        sym(mut v, "i", p.2, 20.0, 12.0, if on { t.link } else { t.muted })
+                        say(mut v, "l", p.1, 13.0, REG, if on { t.text } else { t.dim })
+                    }
+                }
+            }
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) })
+            v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(52.0), align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                    for p in PAGES { if p.0 == page { say(mut v, "t", p.1, 15.0, SEMI, t.text) } }
+                    v.space()
+                    icon_btn(mut v, "x", "xmark", "Close", 28.0, 11.0, t.dim, t.hover, .ClosePopup)
+                }
+                rule(mut v, "line", t.line)
+                v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
+                    v.col("in", ui.Box { gap: 18.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                        match page {
+                            .Status => status_page(a, t, mut v)
+                            .Notifications => notifications_page(a, t, mut v)
+                            .Appearance => appearance_page(a, t, mut v)
+                            .Sidebar => sidebar_page(a, t, mut v)
+                            .Account => account_page(a, t, mut v)
+                            .About => about_page(a, t, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn topic(t: Theme, mut v: ui.View<Msg>, title: str, about: str) {
+    v.col("$title-topic", ui.Box { gap: 3.0 }) { mut v =>
+        say(mut v, "t", title, 13.0, SEMI, t.text)
+        if about != "" { v.text_box("a", about, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(12.0, REG), color: .Some(t.muted) })) }
+    }
+}
+
+fn switch_row(t: Theme, mut v: ui.View<Msg>, label: str, about: str, on: bool, move msg: Msg) needs { Mac } {
+    v.row(label, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.on_click(msg)
+        hot(mut v, v.scope_id())
+        v.describe(if on { ui.SELECTED } else { 0u8 }, label)
+        v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            say(mut v, "l", label, 13.0, REG, t.text)
+            if about != "" { say(mut v, "a", about, 12.0, REG, t.muted) }
+        }
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { rgb(ACCENT_FILL) } else { t.border }), transition: .Snap })
+        v.row("sw", ui.Box { w: .Fixed(34.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 0.0), style: track }) { mut v =>
+            v.rect("k", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(rgb(WHITE)) }) })
+        }
+    }
+}
+
+fn choice(t: Theme, mut v: ui.View<Msg>, label: str, on: bool, move msg: Msg) needs { Mac } {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(if on { t.soft } else { t.surface }), border_w: 1.0, border: .Some(if on { t.strong } else { t.line }), hover_border: .Some(if on { t.strong } else { t.border }) })
+    v.row(label, ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        hot(mut v, v.scope_id())
+        say(mut v, "l", label, 13.0, if on { MED } else { REG }, if on { t.text } else { t.dim })
+    }
+}
+
+fn status_page(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    let .Some(u) = a.users.get_view_str(a.me) else {
+        say(mut v, "wait", "Connecting…", 13.0, REG, t.muted)
+        return
+    }
+    let set = u.status_text != "" || u.status_emoji != ""
+    topic(t, mut v, "Your status", "Everyone sees it next to your name.")
+    v.row("mine", ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.line) }) }) { mut v =>
+        avatar(a, mut v, "a", a.me, 26.0)
+        if u.status_emoji != "" { emoji(a, mut v, "e", u.status_emoji, 15.0, t.text) }
+        line(a, mut v, "s", if u.status_text != "" { u.status_text } else if set { "" } else { "No status" }, 13.0, REG, if set { t.text } else { t.muted }, 230.0)
+        v.space()
+        if set { button(t, mut v, "clear", "Clear", 0, .Hug, .SaveStatus { clear: true }) }
+        button(t, mut v, "write", "Write…", 0, .Hug, .Pop(.Status))
+    }
+    v.col("presets", ui.Box { gap: 2.0 }) { mut v =>
+        for k in 0..STATUSES.len() {
+            pick_row(t, mut v, "s$k", false, .Preset(k)) { mut v =>
+                emoji(a, mut v, "e", emoji_for(STATUSES[k].emoji), 15.0, t.text)
+                say(mut v, "t", STATUSES[k].text, 13.0, REG, t.text)
+                v.space()
+                say(mut v, "h", STATUSES[k].hint, 12.0, REG, t.muted)
+            }
+        }
+    }
+    rule(mut v, "l1", t.line)
+    switch_row(t, mut v, "Show me as away", "Slack also does it by itself when you stop using it", !u.online, .SetAway(u.online))
+    rule(mut v, "l2", t.line)
+    let until = a.paused_until()
+    topic(t, mut v, "Pause notifications", if until > 0 { "Paused until ${a.when(until)}, on all your devices." } else { "On all your devices, for:" })
+    v.row("snooze", ui.Box { gap: 6.0 }) { mut v =>
+        for s in [("30 min", 30u64), ("1 hour", 60), ("2 hours", 120), ("8 hours", 480)] { button(t, mut v, s.0, s.0, 0, .Fill, .Snooze(s.1)) }
+        if until > 0 { button(t, mut v, "off", "Resume", 1, .Fill, .Snooze(0)) }
+    }
+}
+
+fn notifications_page(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    let on = !a.prefs.notifications_off
+    let (ink, said) = if a.denied { (t.bad, "macOS is blocking the notifications of Relay") } else if a.allowed { (t.good, "macOS allows the notifications of Relay") } else { (t.faint, "macOS has not been asked about notifications yet") }
+    v.row("mac", ui.Box { h: .Fixed(44.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.line) }) }) { mut v =>
+        v.rect("d", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink) }) })
+        say(mut v, "l", said, 13.0, REG, t.text)
+        v.space()
+        button(t, mut v, "open", "System Settings", 0, .Hug, .OpenUrl(NOTIFICATION_SETTINGS))
+    }
+    switch_row(t, mut v, "Notifications on this Mac", "Direct messages, mentions, and what you chose in Slack for each channel", on, .Set(.Notify(!on)))
+    switch_row(t, mut v, "Show the text of messages", "Without it, a notification only says who wrote", a.prefs.notify_text, .Set(.Preview(!a.prefs.notify_text)))
+    switch_row(t, mut v, "Play a sound", "", a.prefs.notify_sound, .Set(.Sound(!a.prefs.notify_sound)))
+    v.row("test", ui.Box {}) { mut v => button(t, mut v, "go", "Send a test notification", 0, .Hug, .TestNotification) }
+}
+
+fn appearance_page(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    topic(t, mut v, "Theme", "System follows the appearance of the Mac.")
+    v.row("look", ui.Box { gap: 8.0 }) { mut v =>
+        for x in [(Look.System, "System"), (Look.Dark, "Dark"), (Look.Light, "Light")] { choice(t, mut v, x.1, a.prefs.look == x.0, .Set(.Look(x.0))) }
+    }
+    rule(mut v, "l", t.line)
+    switch_row(t, mut v, "Animate emoji", "Moving emoji move in messages and in the picker", a.prefs.animate_emoji, .Set(.Animate(!a.prefs.animate_emoji)))
+    rule(mut v, "l2", t.line)
+    topic(t, mut v, "Skin tone", "For the emoji you send and react with, on all your devices.")
+    tones(a, t, mut v, 34.0)
+}
+
+fn sidebar_page(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    topic(t, mut v, "Quiet conversations", "The ones that are put away stay at the end of their section. Unread ones always show.")
+    v.row("quiet", ui.Box { gap: 8.0 }) { mut v =>
+        for x in [(Quiet.Slack, "As in Slack"), (Quiet.Show, "Always show"), (Quiet.Month, "Hide after a month")] { choice(t, mut v, x.1, a.prefs.quiet == x.0, .Set(.Quiet(x.0))) }
+    }
+    rule(mut v, "l", t.line)
+    topic(t, mut v, "Rows at the top", "Hidden ones keep their shortcuts.")
+    v.col("nav", ui.Box { gap: 12.0 }) { mut v =>
+        for x in NAV { let on = a.shows(x.0); switch_row(t, mut v, x.1, "", on, .Set(.Nav { row: x.0.clone(), on: !on })) }
+    }
+}
+
+fn account_page(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    topic(t, mut v, "Workspaces", "Choosing another one starts Relay again.")
+    v.col("teams", ui.Box { gap: 2.0 }) { mut v =>
+        for x in a.teams { team_row(t, mut v, x) }
+        link_row(t, mut v, "add", "plus", "Add another workspace", .SignIn)
+    }
+    rule(mut v, "l", t.line)
+    topic(t, mut v, "Slack", "Your profile, password and the rest of the preferences are in Slack.")
+    v.row("more", ui.Box { gap: 8.0 }) { mut v =>
+        button(t, mut v, "open", "Open Slack's settings", 0, .Hug, .OpenUrl("https://${a.space.domain}/account/settings"))
+        button(t, mut v, "out", "Sign out of ${a.space.name}", 2, .Hug, .SignOut)
+    }
+}
+
+fn about_page(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    v.col("about", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets.xy(0.0, 30.0) }) { mut v =>
+        let img = picture_of(a, APP_ICON)
+        if !img.is_none() { v.image("icon", ui.Size { w: 96.0, h: 96.0 }, img) }
+        say(mut v, "n", "Relay", 20.0, SEMI, t.text)
+        say(mut v, "v", "Version ${a.version} · Blood $BLOOD", 13.0, REG, t.muted)
+        gap(mut v, "g", 1.0, 6.0)
+        say(mut v, "s", ABOUT, 13.0, REG, t.dim)
+        say(mut v, "w", "Author: Nicola Spadari · MIT License", 12.0, REG, t.muted)
+        gap(mut v, "g2", 1.0, 10.0)
+        button(t, mut v, "keys", "Keyboard shortcuts", 0, .Hug, .Pop(.Shortcuts))
+    }
+}
+
+pub const ABOUT: str = "A light, native Slack client for macOS."
+
+/// Where the app's own icon is among the pictures.
+pub const APP_ICON: str = "relay:icon"

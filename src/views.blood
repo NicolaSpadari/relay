@@ -5,7 +5,9 @@ pub struct Theme {
     bg: ui.Color, side: ui.Color, panel: ui.Color, surface: ui.Color, raised: ui.Color, hover: ui.Color, soft: ui.Color
     line: ui.Color, border: ui.Color, strong: ui.Color
     text: ui.Color, dim: ui.Color, muted: ui.Color, faint: ui.Color
-    link: ui.Color, code: ui.Color
+    link: ui.Color, code: ui.Color, good: ui.Color, bad: ui.Color
+    /// The workspace card, raised things under the pointer, the message under it, and the ink of counts.
+    card: ui.Color, lift: ui.Color, row: ui.Color, pale: ui.Color
 }
 
 fn rgb(x: u32) -> ui.Color { rgba(x, 1.0) }
@@ -25,12 +27,22 @@ const RED_FILL: u32 = 0xC93F4A
 const WHITE: u32 = 0xFFFFFF
 
 /// Lines and hovers are mixed here: see-through ones come out too bright in the window.
-pub fn theme() -> Theme {
+pub fn theme(dark: bool) -> Theme {
+    if !dark {
+        let (bg, side) = (rgb(WHITE), rgb(0xF4F4F8))
+        return Theme {
+            bg, side, panel: rgb(0xFBFBFD), surface: rgb(0xF6F6F9), raised: rgb(WHITE), hover: tint(side, 0, 0.05), soft: tint(side, 0x5B5DF0, 0.14)
+            card: rgb(WHITE), lift: rgb(0xECECF2), row: rgb(0xF7F7FA), pale: rgb(0x4D4FE3)
+            line: tint(bg, 0, 0.08), border: tint(bg, 0, 0.15), strong: tint(bg, 0x5B5DF0, 0.55)
+            text: rgb(0x1B1C21), dim: rgb(0x5D606E), muted: rgb(0x686B79), faint: rgb(0x7D808C), link: rgb(0x5B5DF0), code: rgb(0x9A6200), good: rgb(0x16834A), bad: rgb(0xCF2F35)
+        }
+    }
     let (bg, side) = (rgb(0x17181C), rgb(0x202127))
     Theme {
         bg, side, panel: rgb(0x1C1D22), surface: rgb(0x222329), raised: rgb(0x26272E), hover: tint(side, WHITE, 0.06), soft: tint(side, ACCENT, 0.16)
         line: tint(bg, WHITE, 0.08), border: tint(bg, WHITE, 0.14), strong: tint(bg, ACCENT, 0.5)
-        text: rgb(0xECECF1), dim: rgb(0xA4A6B3), muted: rgb(0x8F91A0), faint: rgb(0x6E7080), link: rgb(ACCENT), code: rgb(YELLOW)
+        text: rgb(0xECECF1), dim: rgb(0xA4A6B3), muted: rgb(0x8F91A0), faint: rgb(0x6E7080), link: rgb(ACCENT), code: rgb(YELLOW), good: rgb(GREEN), bad: rgb(RED)
+        card: rgb(0x292A31), lift: rgb(0x2E2F37), row: rgb(0x1C1D22), pale: rgb(0xB4B6FF)
     }
 }
 
@@ -55,33 +67,25 @@ fn sym(mut v: ui.View<Msg>, key: str, name: str, box: f32, pt: f32, color: ui.Co
     v.system_symbol(key, name, box, pt, 1u8, ui.IconTint.Color { color })
 }
 
-/// A small label under whatever the pointer rests on. Draw it inside a stack `w` by `h`.
-fn tip(mut v: ui.View<Msg>, text: str, w: f32, h: f32, align: ui.Align) {
-    if text == "" { return }
-    let wide = v.measure_text(text, ui.Font.sized(12.0, MED)) + 18.0
-    let st = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, radius: 5.0, bg: .Some(rgb(0x2E2F37)), border_w: 1.0, border: .Some(rgb(0x3E3F48)), pad: ui.Insets.xy(8.0, 4.0) })
-    v.col("tip-at", ui.Box { w: .Fixed(w), h: .Fixed(h + 30.0), align, justify: .End }) { mut v =>
-        v.row("tip", ui.Box { w: .Fixed(wide), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => say(mut v, "l", text, 12.0, MED, rgb(0xF2F2F2)) }
+/// The Mac shows `label` next to the pointer.
+fn icon_btn(mut v: ui.View<Msg>, key: str, name: str, label: str, side: f32, pt: f32, color: ui.Color, hover: ui.Color, move msg: Msg) needs { Mac } {
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover) })
+    // This one is flatter than the others and looks too high in the middle.
+    let low: f32 = if name.starts_with("sidebar.") { 2.0 } else { 0.0 }
+    v.col(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: low, right: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(msg)
+        hot(mut v, v.scope_id())
+        v.describe(0u8, label)
+        if v.hover_within(v.scope_id()) { Mac.hint(label); Mac.point(1) }
+        sym(mut v, "i", name, pt + 5.0, pt, color)
     }
 }
 
-fn icon_btn(mut v: ui.View<Msg>, key: str, name: str, label: str, side: f32, pt: f32, color: ui.Color, hover: ui.Color, move msg: Msg) {
-    tipped_btn(mut v, key, name, label, side, pt, color, hover, .Center, msg)
-}
+/// The pointer over a part that listens to the mouse without being a button: 0 the arrow, 2 the text beam.
+fn plain(mut v: ui.View<Msg>, id: ui.Id, pointer: i32) needs { Mac } { if v.hovered() == id { Mac.point(pointer) } }
 
-/// `align` says which way the tip grows: `.Start` for buttons at the left edge of the window.
-fn tipped_btn(mut v: ui.View<Msg>, key: str, name: str, label: str, side: f32, pt: f32, color: ui.Color, hover: ui.Color, align: ui.Align, move msg: Msg) {
-    let over = v.hover_within(v.scope_id().child(key))
-    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
-        let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover) })
-        v.col("b", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
-            v.on_click(msg)
-            v.describe(0u8, label)
-            sym(mut v, "i", name, pt + 5.0, pt, color)
-        }
-        if over { tip(mut v, label, side, side, align) }
-    }
-}
+/// Inside a message only some things are for clicking; call it in or right after one of those.
+fn hot(mut v: ui.View<Msg>, id: ui.Id) needs { Mac } { if v.hover_within(id) { Mac.point(1) } }
 
 /// What scrolls under a node. The innermost input handler gets the wheel, so it has to pass it on.
 @derive(Copy)
@@ -96,7 +100,7 @@ fn Under.wheel(u: Under, dy: f32) -> ui.Reply<Msg> {
 }
 
 /// Like `icon_btn`, for buttons that open a menu where they are.
-fn menu_btn(mut v: ui.View<Msg>, key: str, label: str, side: f32, color: ui.Color, hover: ui.Color, menu: Popup, under: Under) {
+fn menu_btn(mut v: ui.View<Msg>, key: str, label: str, side: f32, color: ui.Color, hover: ui.Color, menu: Popup, under: Under) needs { Mac } {
     icon_btn(mut v, key, "ellipsis", label, side, 13.0, color, hover, .Pop(menu.clone()))
     v.on_input { move e => match e.kind {
         .Down { .. } => .Send(.PopAt { popup: menu.clone(), x: e.rect.x + e.x, y: e.rect.y + e.rect.h + 4.0 })
@@ -115,7 +119,7 @@ fn right_click(mut v: ui.View<Msg>, menu: Popup, under: Under) {
 }
 
 /// A list of `n` equal rows that only builds the ones on screen.
-fn long_list(a: App, mut v: ui.View<Msg>, key: str, which: u8, n: u64, row_h: f32, view: f32, body: |mut ui.View<Msg>, u64| -> ()) {
+fn long_list(a: App, mut v: ui.View<Msg>, key: str, which: u8, n: u64, row_h: f32, view: f32, body: |mut ui.View<Msg>, u64| -> ()) needs { Mac } {
     let most = std.num.max(n.to_f32() * row_h - view, 0.0)
     let y = std.num.min(a.lists[which.to_u64()], most)
     let first = (y / row_h).to_u64()
@@ -129,14 +133,15 @@ fn long_list(a: App, mut v: ui.View<Msg>, key: str, which: u8, n: u64, row_h: f3
     v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.List { which, dy, most }), _ => .Pass } }
 }
 
-fn button(t: Theme, mut v: ui.View<Msg>, key: str, label: str, kind: u8, w: ui.Sizing, move msg: Msg) {
+fn button(t: Theme, mut v: ui.View<Msg>, key: str, label: str, kind: u8, w: ui.Sizing, move msg: Msg) needs { Mac } {
     let fill = if kind == 1 { rgb(ACCENT_FILL) } else if kind == 2 { rgb(RED_FILL) } else { t.surface }
     let st = v.style(ui.Style {
         radius: 6.0, bg: .Some(fill), border_w: 1.0, border: .Some(if kind == 0 { t.border } else { fill })
-        hover_bg: .Some(if kind == 1 { rgb(0x7173F2) } else if kind == 2 { rgb(0xDB4F5A) } else { rgb(0x2E2F37) })
+        hover_bg: .Some(if kind == 1 { rgb(0x7173F2) } else if kind == 2 { rgb(0xDB4F5A) } else { t.lift })
     })
     v.row(key, ui.Box { w, h: .Fixed(30.0), align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         v.on_click(msg)
+        hot(mut v, v.scope_id())
         say(mut v, "l", label, 13.0, MED, if kind == 0 { t.text } else { rgb(WHITE) })
     }
 }
@@ -155,22 +160,33 @@ fn rounded(mut v: ui.View<Msg>, key: str, img: ui.ImageId, w: f32, h: f32, radiu
     v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { radius, clip_children: true }) }) { mut v => v.image("p", ui.Size { w, h }, img) }
 }
 
+/// `url` is a picture, or the emoji an app has for its icon.
 fn photo(a: App, mut v: ui.View<Msg>, key: str, url: str, initials: str, color: u32, size: f32) {
     let radius = size * 0.22
     let img = picture_of(a, url)
-    if url != "" && !img.is_none() {
+    if !img.is_none() {
         rounded(mut v, key, img, size, size, radius)
         return
     }
-    let st = v.style(ui.Style { radius, bg: .Some(rgb(color)) })
+    let drawn = url != "" && !url.contains("://")
+    let st = v.style(ui.Style { radius, bg: .Some(if drawn { theme(a.is_dark()).hover } else { rgb(color) }) })
     v.col(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: st }) { mut v =>
-        say(mut v, "n", initials, size * 0.4, SEMI, rgb(WHITE))
+        if drawn { emoji(a, mut v, "e", url, size * 0.55, rgb(WHITE)) } else { say(mut v, "n", initials, size * 0.4, SEMI, rgb(WHITE)) }
     }
 }
 
+/// People who left the company are gray, as in Slack.
+pub fn User.photo(u: User, large: bool) -> str {
+    let url = if large { u.avatar_large } else { u.avatar }
+    if u.deleted && url != "" { "$url$GRAY" } else { url.clone() }
+}
+
 fn avatar(a: App, mut v: ui.View<Msg>, key: str, id: str, size: f32) {
-    if a.users.get_view_str(id) is .Some(u) { photo(a, mut v, key, if size > 100.0 { u.avatar_large } else { u.avatar }, u.initials, u.avatar_color, size) }
-    else { photo(a, mut v, key, "", "?", avatar_color(id), size) }
+    if a.users.get_view_str(id) is .Some(u) {
+        // The small one until the large one is here.
+        let large = size > 100.0 && !picture_of(a, u.photo(true)).is_none()
+        photo(a, mut v, key, u.photo(large), u.initials, u.avatar_color, size)
+    } else { photo(a, mut v, key, "", "?", avatar_color(id), size) }
 }
 
 fn dot(mut v: ui.View<Msg>, size: f32, fill: ui.Color, ring: ui.Color) {
@@ -194,7 +210,7 @@ fn emoji(a: App, mut v: ui.View<Msg>, key: str, shown: str, size: f32, color: ui
         let url = a.custom.get_cloned_str(shown.trim_matches(":")) ?? ""
         let img = picture_of(a, url)
         let side = size * 1.25
-        if img.is_none() { if url == "" { say(mut v, key, shown, size * 0.7, REG, color) } else { gap(mut v, key, side, side) } }
+        if img.is_none() { if url == "" { say(mut v, key, shown, size * 0.7, REG, color) } else { v.rect(key, ui.Box { w: .Fixed(side), h: .Fixed(side), style: v.style(ui.Style { radius: 4.0, bg: .Some(color.with_alpha(0.1)) }) }) } }
         else { v.image(key, ui.Size { w: side, h: side }, img) }
         return
     }
@@ -203,10 +219,11 @@ fn emoji(a: App, mut v: ui.View<Msg>, key: str, shown: str, size: f32, color: ui
 }
 
 /// How many wait for me. Soft, so that a few of them do not shout.
-fn pill(t: Theme, mut v: ui.View<Msg>, key: str, n: u32) {
-    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(tint(t.side, ACCENT, 0.26)) })
+/// Gray when nobody wrote to me in particular.
+fn pill(t: Theme, mut v: ui.View<Msg>, key: str, n: u32, quiet: bool) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if quiet { t.hover } else { tint(t.side, ACCENT, 0.26) }) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(17.0), min_w: 17.0, align: .Center, justify: .Center, pad: ui.Insets.xy(5.0, 0.0), style: st }) { mut v =>
-        say(mut v, "n", if n > 99 { "99+" } else { "$n" }, 11.0, SEMI, rgb(0xB4B6FF))
+        say(mut v, "n", if n > 99 { "99+" } else { "$n" }, 11.0, SEMI, if quiet { t.muted } else { t.pale })
     }
 }
 
@@ -221,28 +238,38 @@ pub fn box_id(p: Pane) -> ui.Id {
     }
 }
 
-pub fn draw(a: App, mut v: ui.View<Msg>) {
-    let t = theme()
+pub fn draw(a: App, mut v: ui.View<Msg>) needs { Mac } {
+    Mac.hint("")
+    Mac.peek("")
+    // The arrow, unless something for clicking says otherwise: a message listens to the mouse everywhere.
+    Mac.point(0)
+    let t = theme(a.is_dark())
     let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        if !a.signed { sign_in(a, t, mut v); return }
+        if !a.signed { sign_in(a, t, mut v); drawn(mut v); return }
         keys(a, mut v)
         v.row("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if !a.prefs.side_hidden { sidebar(a, t, mut v) }
+            sidebar(a, t, mut v)
             v.col("stage", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 if a.screen is .Channel { conversation(a, t, mut v) } else { list_screen(a, t, mut v) }
             }
             if !(a.right is .None) { right_pane(a, t, mut v) }
         }
         if a.dragging {
-            v.col("drop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgba(0x1C1D33, 0.8)) }) }) { mut v => say(mut v, "l", "Drop to attach", 20.0, SEMI, t.text) }
+            v.col("drop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgba(0x1C1D33, 0.8)) }) }) { mut v => say(mut v, "l", "Drop to attach", 20.0, SEMI, rgb(WHITE)) }
         }
+        if a.peek_open && a.popup is .None { person_card(a, t, mut v, a.peek) }
         if !(a.popup is .None) { popup(a, t, mut v) }
         if a.toast != "" { toast(a, t, mut v) }
+        drawn(mut v)
     }
 }
 
-fn sign_in(a: App, t: Theme, mut v: ui.View<Msg>) {
+/// To route an event the toolkit also runs `draw`, skipping every part the event is not for. Those runs
+/// miss what is under the pointer; they never get into this empty part.
+fn drawn(mut v: ui.View<Msg>) needs { Mac } { v.col("drawn", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0) }) { mut _v => Mac.drawn() } }
+
+fn sign_in(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     v.col("sign-in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
         say(mut v, "name", "Relay", 26.0, SEMI, t.text)
         say(mut v, "about", if a.toast != "" && a.toast_error { a.toast } else { "Your Slack workspaces in a light, native app." }, 14.0, REG, t.muted)
@@ -268,6 +295,7 @@ fn keys(a: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'h' }, both, .Huddle(a.active.clone()))
     v.key(.Char { ch: 'u' }, cmd, .Attach(.Main))
     v.key(.Char { ch: '\\' }, cmd, .ToggleSide)
+    v.key(.Char { ch: ',' }, cmd, .Pop(.Settings(.Status)))
     v.key(.Char { ch: '.' }, cmd, if a.right is .None { Msg.Details(.About) } else { Msg.CloseRight })
     v.key(.Char { ch: '/' }, cmd, .Pop(.Shortcuts))
     v.key(.Up, ui.Mods { opt: true }, .Step { down: false, unread: false })
@@ -280,6 +308,9 @@ fn keys(a: App, mut v: ui.View<Msg>) {
 
 // -- Sidebar ----------------------------------------------------------------------------------
 
+/// More than the messages we look at to count them.
+const MANY: u32 = 20
+
 const SPACE_H: f32 = 52.0
 const FOOT_H: f32 = 49.0
 const ROW_H: f32 = 28.0
@@ -291,22 +322,44 @@ fn side_style(t: Theme, mut v: ui.View<Msg>, on: bool, opacity: f32) -> ui.Style
     v.style(ui.Style { radius: 7.0, opacity, bg: if on { .Some(t.soft) } else { .None }, hover_bg: .Some(if on { t.soft } else { t.hover }) })
 }
 
-fn side_link(t: Theme, mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, count: u32, move msg: Msg) {
+/// The narrow sidebar has the pictures only; `count` goes on their corner and the pointer brings up the name.
+fn rail_count(t: Theme, mut v: ui.View<Msg>, n: u32, quiet: bool) {
+    if n == 0 { return }
+    v.col("count-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v => pill(t, mut v, "count", n, quiet) }
+}
+
+fn side_link(t: Theme, mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, count: u32, thin: bool, move msg: Msg) needs { Mac } {
+    if thin {
+        v.stack(key, ui.Box { h: .Fill }) { mut v =>
+            v.row("r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: side_style(t, mut v, on, 1.0) }) { mut v =>
+                v.on_click(msg)
+                hot(mut v, v.scope_id())
+                v.describe(0u8, label)
+                if v.hover_within(v.scope_id()) { Mac.hint(label) }
+                sym(mut v, "i", icon, 24.0, 14.0, if on { t.link } else { t.muted })
+            }
+            rail_count(t, mut v, count, false)
+        }
+        return
+    }
     v.row(key, ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: side_style(t, mut v, on, 1.0) }) { mut v =>
         v.on_click(msg)
+        hot(mut v, v.scope_id())
         sym(mut v, "i", icon, 20.0, 12.0, if on { t.link } else { t.muted })
         say(mut v, "l", label, 13.0, REG, if on { t.text } else { t.dim })
         v.space()
-        if count > 0 { pill(t, mut v, "n", count) }
+        if count > 0 { pill(t, mut v, "n", count, false) }
     }
 }
 
-fn section(a: App, t: Theme, mut v: ui.View<Msg>, g: SideGroup) {
+fn section(a: App, t: Theme, mut v: ui.View<Msg>, g: SideGroup) needs { Mac } {
+    if a.prefs.side_hidden { v.col("sec", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => rule(mut v, "l", t.line) }; return }
     let folded = a.prefs.closed.contains(g.id)
     v.row("sec", ui.Box { h: .Fill, align: .End, gap: 4.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 3.0 } }) { mut v =>
         let over = v.hover_within(v.scope_id())
         v.row("open", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, gap: 5.0 }) { mut v =>
             v.on_click(.Section(g.id.clone()))
+            hot(mut v, v.scope_id())
             if g.emoji != "" { emoji(a, mut v, "e", g.emoji, 11.0, t.faint) }
             line(a, mut v, "l", g.name, 11.0, SEMI, t.faint, 170.0)
             if folded || over { sym(mut v, "i", if folded { "chevron.right" } else { "chevron.down" }, 12.0, 8.0, t.faint) }
@@ -319,26 +372,51 @@ fn section(a: App, t: Theme, mut v: ui.View<Msg>, g: SideGroup) {
 /// Changes when anything in a sidebar row does, so unchanged rows are reused as they are.
 fn channel_rev(a: App, c: Conversation) -> u64 {
     let on = c.id == a.active && a.screen is .Channel
-    let h = hash_text(if on { 3 } else { 4 }, c.name)
+    let h = hash_text((if on { 3 } else { 4 }) + (if a.is_dark() { 0 } else { 16 }) + if a.prefs.side_hidden { 32 } else { 0 }, c.name)
     h = std_mix(h, c.unread.to_u64() * 65536 + c.mentions.to_u64())
     h = std_mix(h, (if a.is_muted(c.id) { 1u64 } else { 0 }) + (if a.prefs.drafts.contains_str(c.id) { 2u64 } else { 0 }) + (if c.huddle() is .Some(_) { 4u64 } else { 0 }) + (if a.fonts.ready() { 8u64 } else { 0 }))
     let p = c.peer(a.me)
     if a.users.get_view_str(p) is .Some(u) {
-        h = std_mix(hash_text(h, u.status_emoji), (if u.online { 1u64 } else { 0 }) + (if u.in_huddle { 2u64 } else { 0 }) + (if picture_of(a, u.avatar).is_none() { 0u64 } else { 4 }) + (if picture_of(a, a.custom.get_cloned_str(u.status_emoji.trim_matches(":")) ?? "").is_none() { 0u64 } else { 8 }))
+        h = std_mix(hash_text(h, u.status_emoji), (if u.online { 1u64 } else { 0 }) + (if u.in_huddle { 2u64 } else { 0 }) + (if u.deleted { 16u64 } else { 0 }) + (if picture_of(a, u.photo(false)).is_none() { 0u64 } else { 4 }) + mood_rev(a, u.status_emoji) * 8)
     }
     h
 }
 
-fn channel_row(a: App, t: Theme, mut v: ui.View<Msg>, c: Conversation, most: f32) {
-    v.col_rev(c.id, channel_rev(a, c), ui.Box { h: .Fixed(ROW_H) }) { mut v =>
+/// Changes with every frame of a moving status emoji, and never for a still one.
+fn mood_rev(a: App, shown: str) -> u64 {
+    if !shown.starts_with(":") { return 0 }
+    if a.pics.get_view_str(a.custom.get_cloned_str(shown.trim_matches(":")) ?? "") is .Some(p) { if p.image.is_none() { 0 } else { 1 + frame_at(p.ends, a.moving_ms) } } else { 0 }
+}
+
+fn channel_row(a: App, t: Theme, mut v: ui.View<Msg>, c: Conversation, most: f32) needs { Mac } {
+    let thin = a.prefs.side_hidden
+    v.col_rev(c.id, channel_rev(a, c), ui.Box { h: .Fixed(if thin { RAIL_ROW_H } else { ROW_H }) }) { mut v =>
         let on = c.id == a.active && a.screen is .Channel
         let muted = a.is_muted(c.id)
         let unread = c.unread > 0 && !on && !muted
         let ink = if on || unread { t.text } else { t.dim }
         let mark = if on { t.link } else if unread { t.text } else { t.muted }
+        let peer = c.peer(a.me)
+        let n = if c.kind.is_dm() { std.num.max(c.unread, c.mentions) } else { c.mentions }
+        if thin {
+            v.stack("r", ui.Box { h: .Fill }) { mut v =>
+                v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: side_style(t, mut v, on, if muted && !on { 0.55 } else { 1.0 }) }) { mut v =>
+                    v.on_click(.Open(c.id.clone()))
+                    v.describe(0u8, c.name)
+                    if c.kind is .Dm { face(a, mut v, "i", peer, 24.0, t.side, t.faint) }
+                    else {
+                        // A # would be the same for all of them.
+                        let mark = if c.kind is .GroupDm { "${std.num.max(c.members.len(), 2) - 1}" } else { initials(c.name.replace("-", " ").replace("_", " ")) }
+                        v.col("i", ui.Box { w: .Fixed(26.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(if on { t.strong } else { t.hover }) }) }) { mut v => say(mut v, "n", mark, 11.0, SEMI, ink) }
+                    }
+                }
+                if !on && !muted { rail_count(t, mut v, if n > 0 { n } else { c.unread }, n == 0) }
+            }
+            return
+        }
         v.row("r", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: side_style(t, mut v, on, if muted && !on { 0.55 } else { 1.0 }) }) { mut v =>
             v.on_click(.Open(c.id.clone()))
-            let peer = c.peer(a.me)
+            hot(mut v, v.scope_id())
             match c.kind {
                 .Public => sym(mut v, "i", "number", 20.0, 12.0, mark)
                 .Private => sym(mut v, "i", "lock.fill", 20.0, 10.0, mark)
@@ -347,16 +425,25 @@ fn channel_row(a: App, t: Theme, mut v: ui.View<Msg>, c: Conversation, most: f32
                     v.col("i", ui.Box { w: .Fixed(20.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, bg: .Some(t.border) }) }) { mut v => say(mut v, "n", "${std.num.max(c.members.len(), 2) - 1}", 10.0, MED, t.dim) }
                 }
             }
-            line(a, mut v, "n", c.name, 13.0, if unread { SEMI } else { REG }, ink, 150.0)
+            line(a, mut v, "n", c.name, 13.0, if unread { SEMI } else { REG }, if a.is_gone(c) { t.faint } else { ink }, 150.0)
             v.space()
             if a.users.get_view_str(peer) is .Some(u) {
                 if u.status_emoji != "" { emoji(a, mut v, "mood", u.status_emoji, 12.0, ink) }
-                if u.in_huddle { sym(mut v, "hud", "headphones", 16.0, 10.0, t.muted) }
+                if u.in_huddle { sym(mut v, "hud", "headphones", 18.0, 13.0, t.muted) }
             }
-            if c.huddle() is .Some(_) { sym(mut v, "huddle", "headphones", 16.0, 10.0, rgb(GREEN)) }
+            if c.huddle() is .Some(_) { sym(mut v, "huddle", "headphones", 18.0, 13.0, rgb(GREEN)) }
             if !on && a.prefs.drafts.contains_str(c.id) { sym(mut v, "draft", "pencil", 16.0, 10.0, t.muted) }
-            let n = if c.kind.is_dm() { c.unread } else { c.mentions }
-            if n > 0 && !on && !muted { pill(t, mut v, "count", n) }
+            if n > 0 && !on && !muted { pill(t, mut v, "count", n, false) }
+            else if unread { pill(t, mut v, "count", c.unread, true) }
+        }
+    }
+    if v.hover_within(v.scope_id().child(c.id)) {
+        // Not inside of the row, which is only drawn again when it changes.
+        Mac.point(1)
+        if thin { Mac.hint(c.name) }
+        if a.users.get_view_str(c.peer(a.me)) is .Some(u) {
+            if u.deleted { Mac.hint("${u.name}: deactivated account") }
+            else if u.status_text != "" || u.status_emoji != "" { Mac.hint("${if thin { "${c.name} · " } else { "" }}${u.status_emoji} ${u.status_text}".trim()) }
         }
     }
     right_click(mut v, .ChannelMenu { id: c.id.clone() }, .List { which: SIDE_LIST, most })
@@ -364,39 +451,67 @@ fn channel_row(a: App, t: Theme, mut v: ui.View<Msg>, c: Conversation, most: f32
 
 /// What the sidebar lists, top to bottom; `Head` is an index into the groups.
 @derive(Copy)
-enum SideItem { Threads, Activity, Later, Files, Browse, Head(u64), Chan(u64) }
+enum SideItem { Threads, Activity, Later, Files, Browse, Head(u64), Chan(u64), More(u64) }
 
-fn SideItem.h(s: SideItem) -> f32 { if s is .Head(_) { 34.0 } else { ROW_H } }
+/// Rows and lines between the sections in the narrow sidebar.
+const RAIL_ROW_H: f32 = 34.0
+/// Its buttons do not fit next to those of the window, which decide how narrow it can be.
+const RAIL_TOOLS_H: f32 = 34.0
+
+fn SideItem.h(s: SideItem, thin: bool) -> f32 { if s is .Head(_) { if thin { 15.0 } else { 34.0 } } else if thin { RAIL_ROW_H } else { ROW_H } }
 
 fn side_items(a: App, groups: Vec<SideGroup>) -> Vec<SideItem> {
-    let out: Vec<SideItem> = [.Threads, .Activity, .Later, .Files, .Browse]
+    let out: Vec<SideItem> = []
+    let rows: [SideItem; 5] = [.Threads, .Activity, .Later, .Files, .Browse]
+    for k in 0..NAV.len() { if a.shows(NAV[k].0) { out.push(rows[k]) } }
     for k in 0..groups.len() {
         out.push(.Head(k))
         let folded = a.prefs.closed.contains(groups[k].id)
         // A folded section still shows what needs attention.
         for i in groups[k].items { if !folded || (a.chans[i].unread > 0 && !a.is_muted(a.chans[i].id)) || a.chans[i].id == a.active { out.push(.Chan(i)) } }
+        if !folded && groups[k].quiet.len() > 0 {
+            out.push(.More(k))
+            if a.prefs.opened.contains(groups[k].id) { for i in groups[k].quiet { out.push(.Chan(i)) } }
+        }
     }
     out
 }
 
-fn side_item(a: App, t: Theme, mut v: ui.View<Msg>, s: SideItem, groups: Vec<SideGroup>, mentions: u32, most: f32) {
+fn side_item(a: App, t: Theme, mut v: ui.View<Msg>, s: SideItem, groups: Vec<SideGroup>, mentions: u32, most: f32) needs { Mac } {
     match s {
-        .Threads => side_link(t, mut v, "threads", "bubble.left.and.text.bubble.right", "Threads", a.screen == .Hits(.Threads), 0, .Hits(.Threads))
-        .Activity => side_link(t, mut v, "activity", "bell", "Activity", a.screen == .Hits(.Mentions), mentions, .Hits(.Mentions))
-        .Later => side_link(t, mut v, "later", "bookmark", "Later", a.screen == .Hits(.Later), 0, .Hits(.Later))
-        .Files => side_link(t, mut v, "files", "doc.on.doc", "Files", a.screen is .Files, 0, .Show(.Files))
-        .Browse => side_link(t, mut v, "browse", "list.bullet", "Browse channels", a.screen is .Browse, 0, .Show(.Browse))
+        .Threads => side_link(t, mut v, "threads", "bubble.left.and.text.bubble.right", "Threads", a.screen == .Hits(.Threads), 0, a.prefs.side_hidden, .Hits(.Threads))
+        .Activity => side_link(t, mut v, "activity", "bell", "Activity", a.screen == .Hits(.Mentions), mentions, a.prefs.side_hidden, .Hits(.Mentions))
+        .Later => side_link(t, mut v, "later", "bookmark", "Later", a.screen == .Hits(.Later), 0, a.prefs.side_hidden, .Hits(.Later))
+        .Files => side_link(t, mut v, "files", "doc.on.doc", "Files", a.screen is .Files, 0, a.prefs.side_hidden, .Show(.Files))
+        .Browse => side_link(t, mut v, "browse", "list.bullet", "Browse channels", a.screen is .Browse, 0, a.prefs.side_hidden, .Show(.Browse))
         .Head(k) => section(a, t, mut v, groups[k])
         .Chan(i) => channel_row(a, t, mut v, a.chans[i], most)
+        .More(k) => {
+            let open = a.prefs.opened.contains(groups[k].id)
+            let thin = a.prefs.side_hidden
+            v.row("more", ui.Box { h: .Fill, align: .Center, justify: if thin { .Center } else { .Start }, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: side_style(t, mut v, false, 1.0) }) { mut v =>
+                v.on_click(.More(groups[k].id.clone()))
+                hot(mut v, v.scope_id())
+                sym(mut v, "i", if open { "chevron.down" } else { "chevron.right" }, 20.0, 9.0, t.faint)
+                let label = if open { "Hide" } else { "${groups[k].quiet.len()} hidden" }
+                if !thin { say(mut v, "l", label, 12.0, REG, t.faint) } else if v.hover_within(v.scope_id()) { Mac.hint(label) }
+            }
+        }
     }
 }
 
 /// The workspace, and the way to another one.
-fn space_row(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn space_row(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     v.col("space", ui.Box { h: .Fixed(SPACE_H), pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 } }) { mut v =>
-        let st = v.style(ui.Style { radius: 9.0, bg: .Some(rgb(0x292A31)), hover_bg: .Some(rgb(0x2E2F37)), border_w: 1.0, border: .Some(t.line) })
+        let st = v.style(ui.Style { radius: 9.0, bg: .Some(t.card), hover_bg: .Some(t.lift), border_w: 1.0, border: .Some(t.line) })
         v.row("r", ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
             v.on_click(.Pop(.Space))
+            hot(mut v, v.scope_id())
+            if a.prefs.side_hidden {
+                if v.hover_within(v.scope_id()) { Mac.hint("${a.space.name}${if a.online { "" } else { " · Connecting…" }}") }
+                v.col("p-at", ui.Box { w: .Fill, align: .Center }) { mut v => photo(a, mut v, "p", a.space.icon, a.space.short_name, ACCENT_FILL, 26.0) }
+                return
+            }
             photo(a, mut v, "p", a.space.icon, a.space.short_name, ACCENT_FILL, 26.0)
             v.col("t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
                 line(a, mut v, "n", a.space.name, 13.0, SEMI, t.text, 165.0)
@@ -410,13 +525,19 @@ fn space_row(a: App, t: Theme, mut v: ui.View<Msg>) {
     }
 }
 
-fn me_row(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn me_row(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     rule(mut v, "foot-line", t.line)
     v.col("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), pad: ui.Insets.all(6.0) }) { mut v =>
         v.row("me", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) }) }) { mut v =>
             v.on_click(.Pop(.Me))
+            hot(mut v, v.scope_id())
             let .Some(u) = a.users.get_view_str(a.me) else { return }
             let paused = a.paused_until() > 0
+            if a.prefs.side_hidden {
+                if v.hover_within(v.scope_id()) { Mac.hint(u.name) }
+                v.col("a-at", ui.Box { w: .Fill, align: .Center }) { mut v => face(a, mut v, "a", a.me, 24.0, t.side, t.faint) }
+                return
+            }
             face(a, mut v, "a", a.me, 24.0, t.side, t.faint)
             line(a, mut v, "n", u.name, 13.0, MED, t.text, 110.0)
             if u.status_emoji != "" { emoji(a, mut v, "mood", u.status_emoji, 12.0, t.text) }
@@ -428,32 +549,38 @@ fn me_row(a: App, t: Theme, mut v: ui.View<Msg>) {
 }
 
 /// Only builds the rows on screen: the rest would cost time in every frame.
-fn sidebar(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn side_tools(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    icon_btn(mut v, "fold", "sidebar.left", if a.prefs.side_hidden { "Widen the sidebar (⌘\\)" } else { "Narrow the sidebar (⌘\\)" }, 28.0, 13.0, t.dim, t.hover, .ToggleSide)
+    icon_btn(mut v, "new", "square.and.pencil", "New message (⌘N)", 28.0, 13.0, t.dim, t.hover, .Pop(.NewMessage))
+}
+
+fn sidebar(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     let groups = a.groups()
     let items = side_items(a, groups)
-    let mentions: u32 = 0
-    for c in a.chans { if !c.kind.is_dm() && !a.is_muted(c.id) { mentions += c.mentions } }
-    let view = std.num.max(a.h - HEAD_H - INSET - SPACE_H - FOOT_H, 60.0)
+    let mentions = a.news.all
+    let thin = a.prefs.side_hidden
+    let view = std.num.max(a.h - HEAD_H - INSET - SPACE_H - FOOT_H - (if thin { RAIL_TOOLS_H } else { 0.0 }), 60.0)
     let total: f32 = 8.0
-    for s in items { total += s.h() }
+    for s in items { total += s.h(thin) }
     let most = std.num.max(total - view, 0.0)
     let y = std.num.min(a.lists[SIDE_LIST.to_u64()], most)
     let first: u64 = 0
     let top: f32 = 0.0
-    while first + 1 < items.len() && top + items[first].h() <= y { top += items[first].h(); first += 1 }
+    while first + 1 < items.len() && top + items[first].h(thin) <= y { top += items[first].h(thin); first += 1 }
     let end = first
     let bottom = top
-    while end < items.len() && bottom < y + view { bottom += items[end].h(); end += 1 }
-    v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, pad: ui.Insets { left: INSET, top: INSET, right: 0.0, bottom: INSET } }) { mut v =>
+    while end < items.len() && bottom < y + view { bottom += items[end].h(thin); end += 1 }
+    v.col("side", ui.Box { w: .Fixed(a.side_w()), h: .Fill, pad: ui.Insets { left: INSET, top: INSET, right: 0.0, bottom: INSET } }) { mut v =>
         v.col("card", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 11.0, bg: .Some(t.side), border_w: 1.0, border: .Some(t.line), clip_children: true }) }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(HEAD_H - INSET), align: .Center, justify: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: INSET } }) { mut v =>
-                icon_btn(mut v, "new", "square.and.pencil", "New message (⌘N)", 28.0, 13.0, t.dim, t.hover, .Pop(.NewMessage))
+                if !thin { side_tools(a, t, mut v) }
             }
+            if thin { v.row("tools", ui.Box { h: .Fixed(RAIL_TOOLS_H), align: .Start, justify: .Center }) { mut v => side_tools(a, t, mut v) } }
             space_row(a, t, mut v)
             v.col("list", ui.Box { h: .Fixed(view), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 let at = ui.ListAt { first, end, anchor: first, top: top - y, sticky: .None, count: items.len() }
                 v.list("rows", ui.Box { h: .Fixed(view) }, at) { mut v =>
-                    for k in first..end { v.col_ix(k, ui.Box { h: .Fixed(items[k].h()), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => side_item(a, t, mut v, items[k], groups, mentions, most) } }
+                    for k in first..end { v.col_ix(k, ui.Box { h: .Fixed(items[k].h(thin)), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => side_item(a, t, mut v, items[k], groups, mentions, most) } }
                 }
             }
             v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.List { which: SIDE_LIST, dy, most }), _ => .Pass } }
@@ -462,17 +589,17 @@ fn sidebar(a: App, t: Theme, mut v: ui.View<Msg>) {
     }
 }
 
-fn member_item(a: App, t: Theme, mut v: ui.View<Msg>, id: str) {
+fn member_item(a: App, t: Theme, mut v: ui.View<Msg>, id: str) needs { Mac } {
     v.col("p", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v => person_row(a, t, mut v, "p", id, false, .Profile(id.clone())) }
 }
 
-fn browse_item(a: App, t: Theme, mut v: ui.View<Msg>, c: ChannelInfo, w: f32) {
+fn browse_item(a: App, t: Theme, mut v: ui.View<Msg>, c: ChannelInfo, w: f32) needs { Mac } {
     v.col("p", ui.Box { pad: ui.Insets.xy(12.0, 2.0) }) { mut v => browse_row(a, t, mut v, c, w) }
 }
 
 // -- Conversation -----------------------------------------------------------------------------
 
-fn conversation(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn conversation(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     let i = match a.find(a.active) {
         .Some(i) => i
         .None => {
@@ -483,18 +610,25 @@ fn conversation(a: App, t: Theme, mut v: ui.View<Msg>) {
     let c = a.chans[i]
     v.col("conversation", ui.Box { h: .Fill }) { mut v =>
         header(a, t, mut v, c)
-        bookmarks(a, t, mut v)
         if c.huddle() is .Some(h) { huddle_banner(a, t, mut v, h, c.id) }
         v.stack("feed", ui.Box { h: .Fill }) { mut v =>
-            feed(a, t, mut v, a.feed, false)
+            if c.sealed {
+                v.col("sealed", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+                    sym(mut v, "i", "lock.fill", 26.0, 18.0, t.faint)
+                    say(mut v, "t", "Slack does not show this channel from outside", 14.0, SEMI, t.text)
+                    say(mut v, "l", "Join it to read what is in it.", 13.0, REG, t.muted)
+                }
+            } else { feed(a, t, mut v, a.feed, false) }
             suggestions(a, t, mut v, .Main)
-            if c.has_newer || !a.feed.stick {
-                v.col("jump-at", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
-                    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(ACCENT_FILL)), shadow_blur: 10.0, shadow_alpha: 0.3 })
-                    v.row("jump", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+            let seen = a.jump_glow()
+            if seen > 0.0 {
+                v.col("jump-at", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(ACCENT_FILL)), shadow_blur: 8.0, shadow_alpha: 0.25, opacity: seen })
+                    v.row("jump", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
                         v.on_click(.Latest)
-                        sym(mut v, "i", "arrow.down", 14.0, 11.0, rgb(WHITE))
-                        say(mut v, "l", if c.has_newer { "Jump to latest" } else { "Latest messages" }, 13.0, SEMI, rgb(WHITE))
+                        hot(mut v, v.scope_id())
+                        sym(mut v, "i", "arrow.down", 12.0, 9.0, rgb(WHITE))
+                        say(mut v, "l", "Latest messages", 12.0, MED, rgb(WHITE))
                     }
                 }
             }
@@ -504,10 +638,8 @@ fn conversation(a: App, t: Theme, mut v: ui.View<Msg>) {
 }
 
 /// The bar above the conversation and the lists: what is open, search, and the buttons for the panels at the sides.
-fn toolbar(a: App, t: Theme, mut v: ui.View<Msg>, name: |mut ui.View<Msg>| -> (), tools: |mut ui.View<Msg>| -> ()) {
-    // Without the sidebar the window's buttons are here.
-    let left: f32 = if a.prefs.side_hidden { 86.0 } else { 14.0 }
-    v.row("header", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+fn toolbar(a: App, t: Theme, mut v: ui.View<Msg>, name: |mut ui.View<Msg>| -> (), tools: |mut ui.View<Msg>| -> ()) needs { Mac } {
+    v.row("header", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
         icon_btn(mut v, "back", "chevron.left", "Back (⌘[)", 24.0, 12.0, if a.can_go(true) { t.dim } else { t.border }, t.hover, .Back)
         icon_btn(mut v, "fwd", "chevron.right", "Forward (⌘])", 24.0, 12.0, if a.can_go(false) { t.dim } else { t.border }, t.hover, .Forward)
         gap(mut v, "g", 4.0, 1.0)
@@ -517,6 +649,7 @@ fn toolbar(a: App, t: Theme, mut v: ui.View<Msg>, name: |mut ui.View<Msg>| -> ()
             let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.line), hover_border: .Some(t.border) })
             v.row("find", ui.Box { w: .Fixed(210.0), h: .Fixed(30.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(9.0, 0.0), style: st }) { mut v =>
                 v.on_click(.Pop(.Switcher))
+                hot(mut v, v.scope_id())
                 sym(mut v, "i", "magnifyingglass", 16.0, 11.0, t.faint)
                 say(mut v, "l", "Go to or search…", 13.0, REG, t.faint)
                 v.space()
@@ -527,54 +660,55 @@ fn toolbar(a: App, t: Theme, mut v: ui.View<Msg>, name: |mut ui.View<Msg>| -> ()
         } else { icon_btn(mut v, "find", "magnifyingglass", "Go to or search (⌘K)", 28.0, 13.0, t.dim, t.hover, .Pop(.Switcher)) }
         gap(mut v, "g2", 2.0, 1.0)
         tools(mut v)
-        icon_btn(mut v, "side", "sidebar.left", if a.prefs.side_hidden { "Show the sidebar (⌘\\)" } else { "Hide the sidebar (⌘\\)" }, 28.0, 13.0, if a.prefs.side_hidden { t.muted } else { t.link }, t.hover, .ToggleSide)
-        if a.screen is .Channel { tipped_btn(mut v, "panel", "sidebar.right", "Details (⌘.)", 28.0, 13.0, if a.right is .None { t.muted } else { t.link }, t.hover, .End, if a.right is .None { Msg.Details(.About) } else { Msg.CloseRight }) }
+        if a.screen is .Channel { icon_btn(mut v, "panel", "sidebar.right", "Details (⌘.)", 28.0, 13.0, if a.right is .None { t.muted } else { t.link }, t.hover, if a.right is .None { Msg.Details(.About) } else { Msg.CloseRight }) }
     }
     rule(mut v, "header-line", t.line)
 }
 
-fn header(a: App, t: Theme, mut v: ui.View<Msg>, c: Conversation) {
+fn header(a: App, t: Theme, mut v: ui.View<Msg>, c: Conversation) needs { Mac } {
     let peer = c.peer(a.me)
     let about = c.topic.clone()
-    let mood = ""
-    if a.users.get_view_str(peer) is .Some(u) { about = first_of(u.status_text, u.title, ""); mood = u.status_emoji.clone() }
+    if a.users.get_view_str(peer) is .Some(u) { about = if u.deleted { "Deactivated account" } else { first_of(u.status_text, u.title, "") } }
     if about == "" && c.member_count > 0 && !(c.kind is .Dm) { about = if c.member_count == 1 { "1 member" } else { "${c.member_count} members" } }
     // What stays of the bar next to the search field and the buttons.
-    let room = std.num.max(a.stage_w() - (if a.stage_w() > 620.0 { 470.0 } else { 270.0 }) - (if a.prefs.side_hidden { 72.0 } else { 0.0 }), 80.0)
+    let room = std.num.max(a.stage_w() - (if a.stage_w() > 620.0 { 440.0 } else { 240.0 }), 80.0)
     toolbar(a, t, mut v, { mut v =>
         v.row("title", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(t.hover) }) }) { mut v =>
             v.on_click(if peer != "" { Msg.Profile(peer.clone()) } else { Msg.Details(.About) })
+            hot(mut v, v.scope_id())
             if peer != "" { avatar(a, mut v, "i", peer, 26.0) }
             else { sym(mut v, "i", if c.kind is .Public { "number" } else if c.kind is .Private { "lock.fill" } else { "person.2" }, 18.0, 13.0, t.muted) }
             v.col("t", ui.Box { w: .Hug, gap: 0.0 }) { mut v =>
                 v.row("n", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                     line(a, mut v, "n", c.name, 14.0, SEMI, t.text, room)
-                    if mood != "" { emoji(a, mut v, "mood", mood, 12.0, t.text) }
                     if a.is_muted(c.id) { sym(mut v, "muted", "bell.slash", 14.0, 10.0, t.muted) }
                 }
                 line(a, mut v, "s", about, 11.0, REG, t.muted, room)
             }
         }
-    }, { mut v => menu_btn(mut v, "more", "More", 28.0, t.dim, t.hover, .ChannelMenu { id: c.id.clone() }, .Nothing) })
+    }, { mut v =>
+        links_button(a, t, mut v)
+        menu_btn(mut v, "more", "More", 28.0, t.dim, t.hover, .ChannelMenu { id: c.id.clone() }, .Nothing)
+    })
 }
 
-fn bookmarks(a: App, t: Theme, mut v: ui.View<Msg>) {
-    let .Some(list) = a.bookmarks.get_view_str(a.active) else { return }
-    if list.len() == 0 { return }
-    v.row("marks", ui.Box { h: .Fixed(31.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        for k in 0..list.len() {
-            let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) })
-            v.row("b$k", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
-                v.on_click(.Link(list[k].url.clone()))
-                if list[k].emoji == "" { sym(mut v, "i", "link", 15.0, 10.0, t.muted) } else { say(mut v, "e", list[k].emoji, 13.0, REG, t.text) }
-                line(a, mut v, "l", list[k].title, 13.0, REG, t.dim, 190.0)
-            }
-        }
+/// Everything pinned to the top of the conversation, behind one button.
+fn links_button(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
+    let n = if a.bookmarks.get_view_str(a.active) is .Some(list) { list.len() } else { 0 }
+    if n == 0 { return }
+    let wide = a.stage_w() > 760.0
+    v.row("links", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) }) }) { mut v =>
+        v.on_click(.Pop(.Links))
+        hot(mut v, v.scope_id())
+        if v.hover_within(v.scope_id()) { Mac.hint("Pinned links") }
+        sym(mut v, "i", "link", 16.0, 11.0, t.dim)
+        say(mut v, "l", if wide { "Pinned links" } else { "$n" }, 12.0, REG, t.dim)
+        if wide { say(mut v, "n", "$n", 12.0, REG, t.faint) }
     }
-    rule(mut v, "marks-line", t.line)
+    v.on_input { move e => if e.kind is .Down { .. } { .Send(.PopAt { popup: .Links, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
 }
 
-fn huddle_banner(a: App, t: Theme, mut v: ui.View<Msg>, h: Huddle, id: str) {
+fn huddle_banner(a: App, t: Theme, mut v: ui.View<Msg>, h: Huddle, id: str) needs { Mac } {
     let names: Vec<str> = [a.user_name(h.participants[k]) for k in 0..std.num.min(h.participants.len(), 3)]
     let more = h.participants.len() - names.len()
     let text = if names.len() == 0 { "A huddle is happening" }
@@ -590,15 +724,16 @@ fn huddle_banner(a: App, t: Theme, mut v: ui.View<Msg>, h: Huddle, id: str) {
     }
 }
 
-fn join(mut v: ui.View<Msg>, id: str) {
+fn join(mut v: ui.View<Msg>, id: str) needs { Mac } {
     let st = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(ACCENT_FILL)), hover_bg: .Some(rgb(0x7173F2)) })
     v.row("join", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         v.on_click(.Huddle(id.clone()))
+        hot(mut v, v.scope_id())
         say(mut v, "l", "Join", 12.0, SEMI, rgb(WHITE))
     }
 }
 
-fn feed(a: App, t: Theme, mut v: ui.View<Msg>, f: Feed, thread: bool) {
+fn feed(a: App, t: Theme, mut v: ui.View<Msg>, f: Feed, thread: bool) needs { Mac } {
     let at = f.list.shown()
     v.col("wheel", ui.Box { h: .Fixed(f.view), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         if f.rows.len() > 0 {
@@ -622,34 +757,52 @@ fn center_note(mut v: ui.View<Msg>, r: u64, h: f32, text: str, color: ui.Color) 
     v.row_at("n", r, ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v => say(mut v, "l", text, 13.0, REG, color) }
 }
 
-fn row_view(a: App, t: Theme, mut v: ui.View<Msg>, row: Row, r: u64, thread: bool, top: f32, end: f32) {
+fn row_view(a: App, t: Theme, mut v: ui.View<Msg>, row: Row, r: u64, thread: bool, top: f32, end: f32) needs { Mac } {
     let h = row.h + top + end
     match row.kind {
         .Older => center_note(mut v, r, h, "Loading earlier messages…", t.muted)
         .Newer => {
             v.row_at("n", r, ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(.Latest)
-                say(mut v, "l", "Newer messages are not shown here. Jump to latest", 13.0, REG, t.link)
+                hot(mut v, v.scope_id())
+                say(mut v, "l", if a.loading_newer { "Loading newer messages…" } else { "There are newer messages. Jump to latest" }, 13.0, REG, t.link)
             }
         }
         .Date(d) => {
             v.row_at("d", r, ui.Box { h: .Fixed(h), align: .Center, pad: ui.Insets { left: 16.0, top, right: 16.0, bottom: end } }) { mut v =>
                 rule(mut v, "a", t.line)
-                let st = v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(t.border) })
-                v.row("p", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v => say(mut v, "l", d, 12.0, MED, t.dim) }
+                let st = v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(t.border), hover_bg: .Some(t.hover) })
+                v.row("p", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+                    let i = a.find(a.active) ?? return
+                    let day = if row.ix < a.chans[i].messages.len() { (a.chans[i].messages[row.ix].ts.to_i64() + a.zone) / 86400 } else { 0 }
+                    v.on_click(.Pop(.Days(day)))
+                    hot(mut v, v.scope_id())
+                    v.on_input { move e => match e.kind {
+                        .Down { .. } => .Send(.PopAt { popup: .Days(day), x: e.rect.x + e.rect.w / 2.0 - 140.0, y: e.rect.y + e.rect.h + 6.0 })
+                        .Wheel { dy, .. } => .Send(.Scroll { thread, dy })
+                        _ => .Pass
+                    } }
+                    say(mut v, "l", d, 12.0, MED, t.dim)
+                }
                 rule(mut v, "b", t.line)
             }
         }
         .New => {
             v.row_at("d", r, ui.Box { h: .Fixed(h), align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                 rule(mut v, "a", rgb(RED))
-                say(mut v, "l", "New", 12.0, SEMI, rgb(RED))
+                say(mut v, "l", "New", 12.0, SEMI, t.bad)
             }
         }
         .ThreadCount(n) => {
             v.row_at("d", r, ui.Box { h: .Fixed(h), align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                 say(mut v, "l", if n == 0 { "No replies yet" } else if n == 1 { "1 reply" } else { "$n replies" }, 13.0, REG, t.muted)
                 rule(mut v, "a", t.line)
+            }
+        }
+        .Limit => {
+            v.col_at("i", r, ui.Box { h: .Fixed(h), align: .Center, justify: .End, gap: 4.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+                say(mut v, "t", "Older messages are hidden", 13.0, SEMI, t.text)
+                say(mut v, "l", "Slack's free plan only shows the last $FREE_DAYS days.", 13.0, REG, t.muted)
             }
         }
         .Intro => intro(a, t, mut v, r, h, top)
@@ -677,10 +830,10 @@ fn intro(a: App, t: Theme, mut v: ui.View<Msg>, r: u64, h: f32, top: f32) {
     }
 }
 
-fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: u64, thread: bool, top: f32, end: f32) {
+fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: u64, thread: bool, top: f32, end: f32) needs { Mac } {
     let hovered = v.hover_within(v.id_at("m", r))
     let flash = a.flash == m.id
-    let bg: Option<ui.Color> = if flash { .Some(tint(t.bg, ACCENT, 0.2)) } else if hovered { .Some(rgb(0x1C1D22)) } else if m.mentions_me && !thread && !m.notice { .Some(tint(t.bg, YELLOW, 0.06)) } else { .None }
+    let bg: Option<ui.Color> = if flash { .Some(tint(t.bg, ACCENT, 0.2)) } else if hovered { .Some(t.row) } else if m.mentions_me && !thread && !m.notice { .Some(tint(t.bg, YELLOW, 0.06)) } else { .None }
     v.stack_at("m", r, ui.Box { h: .Fixed(row.h + top + end) }) { mut v =>
         let st = v.style(ui.Style { bg, opacity: if m.state is .Pending { 0.6 } else { 1.0 } })
         let edge: f32 = if row.compact { 3.0 } else { 6.0 }
@@ -693,8 +846,10 @@ fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: 
             } else {
                 v.col("g", ui.Box { w: .Fixed(36.0), h: .Fixed(38.0), pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.on_click(.Profile(m.user_id.clone()))
+                    hot(mut v, v.scope_id())
+                    if v.hover_within(v.scope_id()) { Mac.peek(m.user_id) }
                     let url = m.icon.clone()
-                    if url == "" { if a.users.get_view_str(m.user_id) is .Some(u) { url = u.avatar.clone() } }
+                    if url == "" { if a.users.get_view_str(m.user_id) is .Some(u) { url = u.photo(false) } }
                     photo(a, mut v, "p", url, m.initials, m.color, 36.0)
                 }
             }
@@ -719,12 +874,12 @@ fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: 
                 _ => .Pass
             } }
         }
-        if hovered && m.is_sent() && !m.notice { hover_bar(a, t, mut v, m, thread) }
+        if hovered && m.is_sent() && !m.notice && !a.is_preview(m.channel_id) { hover_bar(a, t, mut v, m, thread) }
     }
     if m.is_sent() && !m.notice { right_click(mut v, .MessageMenu { ts: m.id.clone(), thread }, .Feed { thread }) }
 }
 
-fn hover_bar(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, thread: bool) {
+fn hover_bar(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, thread: bool) needs { Mac } {
     v.row("bar-at", ui.Box { h: .Fixed(30.0), justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
         let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(t.border) })
         v.row("bar", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(2.0, 0.0), style: st }) { mut v =>
@@ -732,7 +887,8 @@ fn hover_bar(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, thread: bool) {
                 let sq = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) })
                 v.col("q$e", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: sq }) { mut v =>
                     v.on_click(.React { ts: m.id.clone(), name: e.clone() })
-                    emoji(a, mut v, "e", emoji_for(e), 15.0, t.text)
+                    hot(mut v, v.scope_id())
+                    emoji(a, mut v, "e", emoji_for(toned(e, a.settings.tone)), 15.0, t.text)
                 }
             }
             icon_btn(mut v, "react", "face.smiling", "Add reaction", 26.0, 13.0, t.dim, t.hover, .Pop(.Emoji { ts: m.id.clone() }))
@@ -763,7 +919,7 @@ fn glow(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, part: u64, i: u64, picke
     }
 }
 
-fn lines_view(a: App, t: Theme, mut v: ui.View<Msg>, lines: Vec<Line>, h: f32, jumbo: bool, part: u64, picked: (u64, u64)) {
+fn lines_view(a: App, t: Theme, mut v: ui.View<Msg>, lines: Vec<Line>, h: f32, jumbo: bool, part: u64, picked: (u64, u64)) needs { Mac } {
     for i in 0..lines.len() {
         v.stack_ix(i, ui.Box { h: .Fixed(h) }) { mut v =>
             glow(a, t, mut v, lines[i], part, i, picked)
@@ -775,7 +931,7 @@ fn lines_view(a: App, t: Theme, mut v: ui.View<Msg>, lines: Vec<Line>, h: f32, j
 /// Height of one line of message text.
 const PLAIN_H: f32 = 18.0
 
-fn line_view(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, jumbo: bool) {
+fn line_view(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, jumbo: bool) needs { Mac } {
     {
         // Roomier than the line, or the toolkit would cut words short whenever the real letters come
         // out a little wider than the estimate the line was broken with.
@@ -802,14 +958,18 @@ fn line_view(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, jumbo: bool) {
                     v.text_box("r$k", r.text, .Fixed(r.w * 1.05 + 8.0), .Fixed(PLAIN_H), v.style(ui.Style { font: run_font(r, jumbo), color: .Some(ink), skip_text_measure: true }))
                 } else {
                     v.text("r$k", r.text, st)
-                    if r.link != "" { v.on_click(.Link(r.link.clone())) }
+                    if r.link != "" { 
+                        v.on_click(.Link(r.link.clone()))
+                        hot(mut v, v.last_id())
+                        if r.link.starts_with("slack-user:") && v.hover_within(v.last_id()) { Mac.peek(r.link[11..r.link.len()]) }
+                    }
                 }
             }
         }
     }
 }
 
-fn part_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool) {
+fn part_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool) needs { Mac } {
     v.row_at("p", k, ui.Box { h: .Fixed(p.h), gap: 10.0 }) { mut v =>
         if p.bar is .Some(c) { v.rect("bar", ui.Box { w: .Fixed(4.0), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(c)) }) }) }
         part_body(a, t, mut v, m, p, k, thread)
@@ -821,21 +981,48 @@ fn note_line(mut v: ui.View<Msg>, icon: str, text: str, color: ui.Color) {
     say(mut v, "l", text, 12.0, REG, color)
 }
 
-fn image_box(a: App, t: Theme, mut v: ui.View<Msg>, key: str, url: str, w: f32, h: f32, move msg: Option<Msg>) {
-    let img = picture_of(a, url)
-    let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface) })
-    if img.is_none() { v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) }
-    else { rounded(mut v, key, img, w, h, 8.0) }
-    if move msg is .Some(x) { v.on_click(x) }
+/// The sign on the picture of a video.
+fn play_sign(mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.col("at", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+        v.col("play", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(rgba(0x08080C, 0.65)) }) }) { mut v => sym(mut v, "i", "play.fill", 24.0, 17.0, rgb(WHITE)) }
+    }
 }
 
-fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool) {
+/// The preview of a link: it plays when it is of a video.
+fn preview_file(x: Attachment) -> Option<Msg> {
+    if x.video != "" { .Some(.File(FileInfo { name: first_of(x.title, x.service, "Video"), permalink: x.title_url.clone(), video: x.video.clone(), embed: true, thumb: x.image.clone(), full: x.image.clone() })) }
+    else if x.image.ok() { .Some(.File(FileInfo { name: first_of(x.title, x.service, "Picture"), permalink: first_of(x.title_url, x.image.url, ""), thumb: x.image.clone(), full: x.image.clone() })) }
+    else { .None }
+}
+
+fn image_box(a: App, t: Theme, mut v: ui.View<Msg>, key: str, url: str, w: f32, h: f32, move msg: Option<Msg>) needs { Mac } {
+    let img = picture_of(a, url)
+    if img.is_none() {
+        let failed = if a.pics.get_view_str(url) is .Some(p) { p.failed } else { false }
+        v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, bg: .Some(t.surface) }) }) { mut v =>
+            if failed { sym(mut v, "x", "photo", 24.0, 18.0, t.faint) } else { ui.kit.spinner(mut v, "wait", 18.0, t.muted) }
+        }
+    } else {
+        // The size that was announced can be wrong; a picture is never stretched to it.
+        let (pw, ph) = (w, h)
+        if a.pics.get_view_str(url) is .Some(p) { if p.w > 0.0 && p.h > 0.0 { if p.w * h > p.h * w { ph = w * p.h / p.w } else { pw = h * p.w / p.h } } }
+        v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            rounded(mut v, "p", img, pw, ph, 8.0)
+            if msg is .Some(.File(f)) { if f.video != "" { play_sign(mut v, pw, ph) } }
+        }
+    }
+    if move msg is .Some(x) { v.on_click(x); hot(mut v, v.scope_id().child(key)) }
+}
+
+fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool) needs { Mac } {
     let picked: (u64, u64) = if a.selection.on(m.id, thread) { a.selection.range() } else { (0, 0) }
     match p.kind {
         .Author => {
             v.row("a", ui.Box { h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                 v.row("n", ui.Box { w: .Hug, h: .Hug }) { mut v =>
                     v.on_click(.Profile(m.user_id.clone()))
+                    hot(mut v, v.scope_id())
+                    if v.hover_within(v.scope_id()) { Mac.peek(m.user_id) }
                     say(mut v, "n", m.author, 14.0, SEMI, t.text)
                 }
                 if m.is_bot {
@@ -866,6 +1053,7 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
         .Interactive => {
             v.row("i", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
                 v.on_click(.OpenUrl(a.permalink(m.channel_id, m.id, "")))
+                hot(mut v, v.scope_id())
                 note_line(mut v, "arrow.up.right.square", "This message has buttons. Open it in Slack to use them", t.link)
             }
         }
@@ -873,7 +1061,7 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
         .AttHead(text) => say(mut v, "h", text, 13.0, SEMI, t.text)
         .AttTitle { lines } => { v.col("t", ui.Box { w: .Fill }) { mut v => lines_view(a, t, mut v, lines, 20.0, false, k, picked) } }
         .Picture { url, w, h, file } => {
-            image_box(a, t, mut v, "p", url, w, h, if file >= 0 { Option.Some(Msg.File(m.files[file.to_u64()].clone())) } else { .None })
+            image_box(a, t, mut v, "p", url, w, h, if file >= 0 { Option.Some(Msg.File(m.files[file.to_u64()].clone())) } else { preview_file(m.attachments[(-1 - file).to_u64()]) })
         }
         .FileCard { file } => file_card(a, t, mut v, "f", m.files[file], 320.0)
         .Gallery { from, to } => {
@@ -897,10 +1085,11 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
                     v.stack("x$i", ui.Box { w: .Fixed(pw), h: .Fixed(24.0) }) { mut v =>
                         v.row("b", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, style: st }) { mut v =>
                             v.on_click(.React { ts: m.id.clone(), name: r.kind.clone() })
+                            hot(mut v, v.scope_id())
                             emoji(a, mut v, "e", emoji_for(r.kind), 14.0, t.text)
                             say(mut v, "n", "${r.count}", 12.0, REG, t.text)
                         }
-                        if over { tip(mut v, a.who(r), pw, 24.0, .Start) }
+                        if over { Mac.hint(a.who(r)) }
                     }
                 }
                 if to == m.reactions.len() { icon_btn(mut v, "add", "face.smiling", "Add reaction", 24.0, 12.0, t.muted, t.hover, .Pop(.Emoji { ts: m.id.clone() })) }
@@ -910,6 +1099,7 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
             let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(rgba(0, 0.0)), hover_border: .Some(t.border), hover_bg: .Some(t.surface) })
             v.row("rp", ui.Box { w: .Fill, max_w: 480.0, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
                 v.on_click(.Thread(m.id.clone()))
+                hot(mut v, v.scope_id())
                 for k in 0..std.num.min(m.reply_users.len(), 4) { avatar(a, mut v, "a$k", m.reply_users[k], 22.0) }
                 say(mut v, "n", if m.reply_count == 1 { "1 reply" } else { "${m.reply_count} replies" }, 13.0, SEMI, t.link)
                 let at = ts_num(m.latest_reply)
@@ -919,7 +1109,8 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
         .Failed => {
             v.row("x", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
                 v.on_click(.Retry { ts: m.id.clone() })
-                note_line(mut v, "exclamationmark.triangle", "Not sent. Click to try again", rgb(RED))
+                hot(mut v, v.scope_id())
+                note_line(mut v, "exclamationmark.triangle", "Not sent. Click to try again", t.bad)
             }
         }
     }
@@ -930,17 +1121,17 @@ pub fn App.who(a: App, r: Reaction) -> str {
     let names: Vec<str> = [if r.users[k] == a.me { "You" } else { a.user_name(r.users[k]) } for k in 0..std.num.min(r.users.len(), 8)]
     let more = r.count.to_u64() - std.num.min(names.len(), r.count.to_u64())
     if more > 0 { names.push("$more more") }
-    "${std.text.join(names, ", ")} reacted with :${r.kind}:"
+    "${std.text.join(names, ", ")} reacted with :${plain_name(r.kind)}:"
 }
 
 /// Short stamp for lists: a time today, otherwise a date.
 pub fn App.when(a: App, secs: i64) -> str {
     let at = std.time.at_offset(std.time.Timestamp { ns: secs * 1_000_000_000 }, a.zone)
     let now = std.time.at_offset(std.time.Timestamp { ns: a.now * 1_000_000_000 }, a.zone)
-    if std.time.days_from_civil(at.date) == std.time.days_from_civil(now.date) { clock_text(at.time) } else { day_text(at.date, false, at.date.year != now.date.year) }
+    if std.time.days_from_civil(at.date) == std.time.days_from_civil(now.date) { clock_text(at.time) } else { short_date(at.date, now.date) }
 }
 
-fn huddle_card(a: App, t: Theme, mut v: ui.View<Msg>, h: Huddle, id: str) {
+fn huddle_card(a: App, t: Theme, mut v: ui.View<Msg>, h: Huddle, id: str) needs { Mac } {
     let detail = if h.active { "${h.participants.len()} in the huddle now" } else if h.ended > h.started && h.participants.len() > 0 { "Lasted ${std.num.max((h.ended - h.started) / 60, 1)} min" } else { "Ended" }
     let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(if h.active { rgb(GREEN) } else { t.border }) })
     v.row("h", ui.Box { w: .Fill, max_w: 420.0, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
@@ -954,11 +1145,12 @@ fn huddle_card(a: App, t: Theme, mut v: ui.View<Msg>, h: Huddle, id: str) {
     }
 }
 
-fn file_card(a: App, t: Theme, mut v: ui.View<Msg>, key: str, f: FileInfo, w: f32) {
+fn file_card(a: App, t: Theme, mut v: ui.View<Msg>, key: str, f: FileInfo, w: f32) needs { Mac } {
     let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), hover_bg: .Some(t.raised) })
     v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(54.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         v.row("open", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             v.on_click(.File(f.clone()))
+            hot(mut v, v.scope_id())
             v.col("i", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(t.soft) }) }) { mut v => sym(mut v, "d", "doc", 22.0, 15.0, t.link) }
             v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 line(a, mut v, "n", f.name, 13.0, MED, t.text, w - 110.0)
@@ -972,7 +1164,7 @@ fn file_card(a: App, t: Theme, mut v: ui.View<Msg>, key: str, f: FileInfo, w: f3
 // -- Composer ---------------------------------------------------------------------------------
 
 /// The editable text of a box: lines, selection and caret, plus its keys and mouse.
-fn text_area(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane, b: TextBox, hint: str, width: f32, max_lines: u64) {
+fn text_area(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane, b: TextBox, hint: str, width: f32, max_lines: u64) needs { Mac } {
     let lines = box_lines(a.fonts, b.text, TEXT, width)
     let at = line_of(lines, b.caret)
     // Keep the caret in view when there are more lines than fit.
@@ -1000,14 +1192,17 @@ fn text_area(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane, b: TextBox, hint
                     } else { say(mut v, "l", b.text[l.from..l.to].clone(), 14.0, REG, t.text) }
                 }
                 if a.focus == pane && first + k == at {
+                    // Only its place: `native/mac.m` draws it.
                     v.row("caret", ui.Box { h: .Fill, align: .Center }) { mut v =>
                         gap(mut v, "g", a.fonts.width(TEXT, b.text[l.from..b.caret]) + a.fonts.width(TEXT, b.marked), 1.0)
-                        v.rect("c", ui.Box { w: .Fixed(1.5), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(t.text) }) })
+                        v.rect("c", ui.Box { w: .Fixed(1.5), h: .Fixed(18.0), style: v.style(ui.Style { }) })
                     }
                 }
             }
         }
     }
+    plain(mut v, v.scope_id().child("text"), 2)
+    let holding = a.box_drag == .Some(pane)
     v.on_input { move e =>
         match e.kind {
             .Down { button, clicks } => {
@@ -1015,8 +1210,9 @@ fn text_area(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane, b: TextBox, hint
                 let at = offset_at(a.fonts, b.text, TEXT, lines[k], e.x)
                 if clicks >= 2 { .Send(.PlaceWord { pane, at }) } else { .Send(.Place { pane, at, select: e.mods.shift }) }
             }
+            .Up { .. } | .Cancel => .Send(.PlaceDone)
             .Move => {
-                // Only sent while dragging, because a press captures the pointer.
+                if !holding { return .Pass }
                 let k = first + std.num.min((if e.y > 0.0 { e.y / LINE_H } else { 0.0 }).to_u64(), shown - 1)
                 .Send(.Place { pane, at: offset_at(a.fonts, b.text, TEXT, lines[k], e.x), select: true })
             }
@@ -1028,8 +1224,34 @@ fn text_area(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane, b: TextBox, hint
     }
 }
 
-fn composer(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
+fn composer(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) needs { Mac } {
     let c = if pane == .Reply { a.reply } else { a.main }
+    if a.find(a.active) is .Some(i) {
+        if a.is_gone(a.chans[i]) {
+            v.col("closed", ui.Box { h: .Fixed(composer_h(a.fonts, c, c.width)), align: .Center, justify: .Center, gap: 3.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+                say(mut v, "a", "${a.chans[i].name}'s account is deactivated", 13.0, SEMI, t.dim)
+                say(mut v, "b", "You can read what was written, but not send new messages.", 12.0, REG, t.muted)
+            }
+            return
+        }
+    }
+    if a.is_preview(a.active) {
+        let i = a.find(a.active) ?? return
+        v.col("preview", ui.Box { h: .Fixed(composer_h(a.fonts, c, c.width)), align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            if pane == .Reply { say(mut v, "l", "Join the channel to reply", 13.0, REG, t.muted); return }
+            let st = v.style(ui.Style { corners: .Capsule, bg: .Some(t.raised), border_w: 1.0, border: .Some(t.border), shadow_blur: 12.0, shadow_alpha: 0.25 })
+            v.row("pill", ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 7.0, bottom: 0.0 }, style: st }) { mut v =>
+                line(a, mut v, "l", "You are looking at #${a.chans[i].name}", 13.0, REG, t.dim, 320.0)
+                let go = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(ACCENT_FILL)), hover_bg: .Some(rgb(0x7173F2)) })
+                v.row("join", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: go }) { mut v =>
+                    v.on_click(.JoinChannel(a.active.clone()))
+                    hot(mut v, v.scope_id())
+                    say(mut v, "l", "Join channel", 13.0, MED, rgb(WHITE))
+                }
+            }
+        }
+        return
+    }
     let hint = if pane == .Reply { "Reply…" } else if a.find(a.active) is .Some(i) { if a.chans[i].kind.is_dm() { "Message ${a.chans[i].name}" } else { "Message #${a.chans[i].name}" } } else { "Message" }
     let side: f32 = if pane == .Reply { 12.0 } else { 20.0 }
     v.col("composer", ui.Box { h: .Fixed(composer_h(a.fonts, c, c.width)), pad: ui.Insets { left: side, top: 8.0, right: side, bottom: 0.0 } }) { mut v =>
@@ -1043,7 +1265,7 @@ fn composer(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
                     icon_btn(mut v, "x", "xmark", "Stop editing", 20.0, 10.0, t.muted, t.hover, .StopEdit(pane))
                 }
             }
-            text_area(a, t, mut v, pane, c.box, hint, c.width, 10)
+            text_area(a, t, mut v, pane, c.box, hint, c.width, COMPOSER_LINES)
             if c.uploads.len() > 0 {
                 v.row("ups", ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
                     for k in 0..c.uploads.len() {
@@ -1062,6 +1284,7 @@ fn composer(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
                 if pane == .Reply {
                     v.row("also", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
                         v.on_click(.Broadcast)
+                        hot(mut v, v.scope_id())
                         sym(mut v, "c", if c.broadcast { "checkmark.square.fill" } else { "square" }, 17.0, 12.0, if c.broadcast { t.link } else { t.muted })
                         say(mut v, "l", "Also send to channel", 12.0, REG, t.muted)
                     }
@@ -1071,6 +1294,7 @@ fn composer(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
                 let fill = v.style(ui.Style { radius: 6.0, bg: if ready { .Some(rgb(ACCENT_FILL)) } else { .None }, hover_bg: .Some(if ready { rgb(0x7173F2) } else { t.hover }) })
                 v.col("send", ui.Box { w: .Fixed(32.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: fill }) { mut v =>
                     v.on_click(.Submit(pane))
+                    hot(mut v, v.scope_id())
                     sym(mut v, "i", "paperplane.fill", 18.0, 12.0, if ready { rgb(WHITE) } else { t.faint })
                 }
             }
@@ -1082,7 +1306,7 @@ fn composer(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
 }
 
 /// Sits at the bottom of the message list, just above the composer it belongs to.
-fn suggestions(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
+fn suggestions(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) needs { Mac } {
     let c = if pane == .Reply { a.reply } else { a.main }
     if c.items.len() == 0 || !(a.popup is .None) { return }
     let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(t.border), shadow_blur: 16.0, shadow_alpha: 0.35 })
@@ -1093,6 +1317,7 @@ fn suggestions(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
                 let row = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(ACCENT_FILL)) } else { .None }, hover_bg: .Some(if on { rgb(ACCENT_FILL) } else { t.hover }) })
                 v.row("s$k", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: row }) { mut v =>
                     v.on_click(.Suggest { pane, ix: k })
+                    hot(mut v, v.scope_id())
                     let ink = if on { rgb(WHITE) } else { t.text }
                     if c.items[k].user_id != "" { avatar(a, mut v, "a", c.items[k].user_id, 22.0) }
                     if c.items[k].emoji != "" { emoji(a, mut v, "e", emoji_for(c.items[k].emoji), 17.0, ink) }
@@ -1106,7 +1331,7 @@ fn suggestions(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane) {
 
 // -- Right side -------------------------------------------------------------------------------
 
-fn right_pane(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn right_pane(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     v.rect("right-edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) })
     v.col("right", ui.Box { w: .Fixed(RIGHT_W - 1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.panel) }) }) { mut v =>
         let (icon, kind) = match a.right { .Thread(_) => ("bubble.left.and.text.bubble.right", "Thread"), .Details(_) => ("info.circle", "Details"), _ => ("person", "Profile") }
@@ -1140,20 +1365,21 @@ fn right_pane(a: App, t: Theme, mut v: ui.View<Msg>) {
 }
 
 /// Styled text outside the message list, such as a topic.
-fn rich_text_block(a: App, t: Theme, mut v: ui.View<Msg>, text: str, width: f32) {
+fn rich_text_block(a: App, t: Theme, mut v: ui.View<Msg>, text: str, width: f32) needs { Mac } {
     let parts: Vec<Part> = []
     text_parts(a.fonts, text, a.custom, width, .None, mut parts)
     let none = Message { id: "x" }
     for k in 0..parts.len() { part_view(a, t, mut v, none, parts[k], k, false) }
 }
 
-fn details(a: App, t: Theme, mut v: ui.View<Msg>, tab: Tab) {
+fn details(a: App, t: Theme, mut v: ui.View<Msg>, tab: Tab) needs { Mac } {
     let i = a.find(a.active) ?? return
     let c = a.chans[i]
     v.row("tabs", ui.Box { h: .Fixed(38.0), gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         for x in [(Tab.About, "About"), (Tab.Members, "Members"), (Tab.Pins, "Pins"), (Tab.Files, "Files")] {
             v.col(x.1, ui.Box { w: .Hug, h: .Fill }) { mut v =>
                 v.on_click(.Details(x.0))
+                hot(mut v, v.scope_id())
                 v.row("l", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "t", x.1, 13.0, if tab == x.0 { MED } else { REG }, if tab == x.0 { t.text } else { t.muted }) }
                 if tab == x.0 { v.rect("u", ui.Box { w: .Fill, h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(t.link) }) }) }
             }
@@ -1196,24 +1422,25 @@ fn details(a: App, t: Theme, mut v: ui.View<Msg>, tab: Tab) {
     }
 }
 
-fn fact(a: App, t: Theme, mut v: ui.View<Msg>, key: str, name: str, value: str) {
+fn fact(a: App, t: Theme, mut v: ui.View<Msg>, key: str, name: str, value: str) needs { Mac } {
     v.col(key, ui.Box { gap: 2.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
         say(mut v, "k", name, 12.0, SEMI, t.muted)
         v.col("v", ui.Box {}) { mut v => rich_text_block(a, t, mut v, value, RIGHT_W - 40.0) }
     }
 }
 
-fn person_row(a: App, t: Theme, mut v: ui.View<Msg>, key: str, id: str, on: bool, move msg: Msg) {
+fn person_row(a: App, t: Theme, mut v: ui.View<Msg>, key: str, id: str, on: bool, move msg: Msg) needs { Mac } {
     let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(ACCENT_FILL)) } else { .None }, hover_bg: .Some(if on { rgb(ACCENT_FILL) } else { t.hover }) })
     v.row(key, ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         v.on_click(msg)
+        hot(mut v, v.scope_id())
         avatar(a, mut v, "a", id, 24.0)
         say(mut v, "n", a.user_name(id), 13.0, REG, if on { rgb(WHITE) } else { t.text })
         if a.users.get_view_str(id) is .Some(u) { line(a, mut v, "t", u.title, 12.0, REG, if on { rgb(WHITE) } else { t.muted }, 180.0) }
     }
 }
 
-fn profile(a: App, t: Theme, mut v: ui.View<Msg>, id: str) {
+fn profile(a: App, t: Theme, mut v: ui.View<Msg>, id: str) needs { Mac } {
     let .Some(u) = a.users.get_view_str(id) else { return }
     v.scroll("profile", ui.Box { h: .Fill }) { mut v =>
         v.col("in", ui.Box { gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
@@ -1222,6 +1449,7 @@ fn profile(a: App, t: Theme, mut v: ui.View<Msg>, id: str) {
                 say(mut v, "n", u.real_name, 20.0, SEMI, t.text)
                 v.rect("on", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if u.online { rgb(GREEN) } else { t.faint }) }) })
             }
+            if u.deleted { say(mut v, "gone", "Deactivated account", 13.0, SEMI, t.muted) }
             say(mut v, "title", u.title, 14.0, REG, t.dim)
             if u.status_text != "" || u.status_emoji != "" {
                 v.row("mood", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
@@ -1233,7 +1461,7 @@ fn profile(a: App, t: Theme, mut v: ui.View<Msg>, id: str) {
                 let local = std.time.at_offset(std.time.Timestamp { ns: a.now * 1_000_000_000 }, u.tz_offset)
                 say(mut v, "tz", "${clock_text(local.time)} local time · ${u.tz_label}", 13.0, REG, t.muted)
             }
-            button(t, mut v, "msg", "Message", 1, .Fill, .MessageUser(id.clone()))
+            if !u.deleted { button(t, mut v, "msg", "Message", 1, .Fill, .MessageUser(id.clone())) }
             fact(a, t, mut v, "handle", "Username", "@${u.handle}")
         }
     }
@@ -1241,14 +1469,17 @@ fn profile(a: App, t: Theme, mut v: ui.View<Msg>, id: str) {
 
 // -- Full-width lists -------------------------------------------------------------------------
 
-fn hit_row(a: App, t: Theme, mut v: ui.View<Msg>, k: u64, h: Hit, width: f32) {
+fn hit_row(a: App, t: Theme, mut v: ui.View<Msg>, k: u64, h: Hit, width: f32) needs { Mac } {
     let st = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(t.line), hover_bg: .Some(t.hover) })
     v.row("hit$k", ui.Box { gap: 10.0, pad: ui.Insets.all(10.0), style: st }) { mut v =>
         v.on_click(.Jump { id: h.channel_id.clone(), ts: h.message.id.clone(), thread: h.thread_ts.clone() })
-        if h.message.author != "" { photo(a, mut v, "p", if a.users.get_view_str(h.message.user_id) is .Some(u) { u.avatar.clone() } else { h.message.icon.clone() }, h.message.initials, h.message.color, 32.0) }
+        hot(mut v, v.scope_id())
+        if h.message.author != "" { photo(a, mut v, "p", if a.users.get_view_str(h.message.user_id) is .Some(u) { if u.is_bot && h.message.icon != "" { h.message.icon.clone() } else { u.photo(false) } } else { h.message.icon.clone() }, h.message.initials, h.message.color, 32.0) }
         v.col("t", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             v.row("a", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                if h.unread { v.rect("new", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(t.link) }) }) }
                 say(mut v, "n", h.message.author, 13.0, SEMI, t.text)
+                say(mut v, "why", h.note, 12.0, REG, t.dim)
                 say(mut v, "c", h.channel_name, 12.0, REG, t.muted)
                 say(mut v, "w", if h.message.date == "Today" { h.message.time.clone() } else { h.message.date.clone() }, 12.0, REG, t.muted)
                 if h.message.reply_count > 0 { say(mut v, "r", "${h.message.reply_count} replies", 12.0, REG, t.link) }
@@ -1259,7 +1490,7 @@ fn hit_row(a: App, t: Theme, mut v: ui.View<Msg>, k: u64, h: Hit, width: f32) {
     }
 }
 
-fn list_screen(a: App, t: Theme, mut v: ui.View<Msg>) {
+fn list_screen(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     let title = match a.screen {
         .Hits(l) => match l { .Search(q) => "Results for “$q”", .Mentions => "Activity", .Threads => "Threads", .Later => "Later", .Pins(_) => "Pins" }
         .Files => "Files", .Browse => "Channels", .Channel => ""
@@ -1293,20 +1524,56 @@ fn list_screen(a: App, t: Theme, mut v: ui.View<Msg>) {
     }
 }
 
-fn browse_row(a: App, t: Theme, mut v: ui.View<Msg>, c: ChannelInfo, w: f32) {
+fn browse_row(a: App, t: Theme, mut v: ui.View<Msg>, c: ChannelInfo, w: f32) needs { Mac } {
+    let inside = c.joined || a.find(c.id) is .Some(i) && !a.chans[i].preview
     let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) })
     v.row(c.id, ui.Box { h: .Fixed(50.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
-        v.on_click(if c.joined || a.find(c.id) is .Some(_) { Msg.Open(c.id.clone()) } else { Msg.JoinChannel(c.id.clone()) })
+        v.on_click(if inside { Msg.Open(c.id.clone()) } else { Msg.Preview(c.clone()) })
+        hot(mut v, v.scope_id())
         sym(mut v, "i", "number", 20.0, 14.0, t.dim)
         v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
             say(mut v, "n", c.name, 13.0, SEMI, t.text)
             line(a, mut v, "d", "${c.members} ${if c.members == 1 { "member" } else { "members" }}${if c.topic == "" { "" } else { " · ${c.topic}" }}", 12.0, REG, t.muted, w - 170.0)
         }
-        say(mut v, "j", if c.joined { "Joined" } else { "Join" }, 13.0, REG, if c.joined { rgb(GREEN) } else { t.link })
+        if inside { say(mut v, "j", "Joined", 13.0, REG, t.good) } else { button(t, mut v, "j", "Join", 0, .Hug, .JoinChannel(c.id.clone())) }
     }
 }
 
-fn toast(a: App, t: Theme, mut v: ui.View<Msg>) {
+/// Who a name in a message is, next to the pointer. It stays while the pointer is on it.
+fn person_card(a: App, t: Theme, mut v: ui.View<Msg>, id: str) needs { Mac } {
+    let .Some(u) = a.users.get_view_str(id) else { return }
+    let (w, h) = (280.0f32, 126.0f32)
+    let top = if a.peek_y + 14.0 + h > a.h - 8.0 { a.peek_y - 14.0 - h } else { a.peek_y + 14.0 }
+    let pad = ui.Insets { left: std.num.max(std.num.min(a.peek_x - 40.0, a.w - w - 8.0), 8.0), top: std.num.max(top, 8.0), right: 0.0, bottom: 0.0 }
+    v.col("peek", ui.Box { w: .Fill, h: .Fill, align: .Start, pad, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(t.border), shadow_blur: 20.0, shadow_alpha: 0.35 })
+        v.col("card", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 10.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+            v.on_click(.Profile(id.clone()))
+            hot(mut v, v.scope_id())
+            if v.hover_within(v.scope_id()) { Mac.peek(id) }
+            v.row("who", ui.Box { h: .Fixed(60.0), align: .Center, gap: 10.0 }) { mut v =>
+                face(a, mut v, "f", id, 48.0, t.raised, t.faint)
+                v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    line(a, mut v, "n", u.name, 14.0, SEMI, t.text, 190.0)
+                    if u.deleted { say(mut v, "gone", "Deactivated account", 12.0, REG, t.muted) }
+                    else if u.title != "" { line(a, mut v, "title", u.title, 12.0, REG, t.dim, 190.0) }
+                    if u.status_text != "" || u.status_emoji != "" {
+                        v.row("mood", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                            if u.status_emoji != "" { emoji(a, mut v, "e", u.status_emoji, 12.0, t.text) }
+                            line(a, mut v, "s", u.status_text, 12.0, REG, t.muted, 170.0)
+                        }
+                    }
+                }
+            }
+            v.row("do", ui.Box { gap: 6.0 }) { mut v =>
+                if !u.deleted { button(t, mut v, "msg", "Message", 1, .Fill, .MessageUser(id.clone())) }
+                button(t, mut v, "more", "View profile", 0, .Fill, .Profile(id.clone()))
+            }
+        }
+    }
+}
+
+fn toast(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     v.col("toast-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
         let st = v.style(ui.Style {
             radius: 8.0, bg: .Some(if a.toast_error { tint(t.raised, RED, 0.18) } else { t.raised }), border_w: 1.0
@@ -1314,6 +1581,7 @@ fn toast(a: App, t: Theme, mut v: ui.View<Msg>) {
         })
         v.row("toast", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
             v.on_click(.ToastClick)
+            hot(mut v, v.scope_id())
             line(a, mut v, "t", a.toast, 13.0, REG, t.text, 560.0)
             if a.toast_file != "" { say(mut v, "r", "Show in Finder", 13.0, REG, t.link) }
         }

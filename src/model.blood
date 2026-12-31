@@ -61,7 +61,14 @@ pub struct FileInfo {
     full: ImageRef = ImageRef {}
     created: i64 = 0
     user_id: str = ""
+    /// Where its video plays from, "" for anything else.
+    video: str = ""
+    /// `video` is a page to embed, from another site.
+    embed: bool = false
 }
+
+/// The color of attachments without a bar next to them.
+pub const NO_BAR: u32 = 0xFFFFFFFF
 
 /// Link preview or app attachment.
 @derive(Eq)
@@ -73,6 +80,8 @@ pub struct Attachment {
     title_url: str = ""
     text: str = ""
     image: ImageRef = ImageRef {}
+    /// The page that plays the video `image` is of.
+    video: str = ""
 }
 
 @derive(Eq)
@@ -90,7 +99,7 @@ pub struct Message {
     author: str = ""
     initials: str = ""
     color: u32 = 0
-    /// Overrides the user photo, for apps that post with their own icon.
+    /// Overrides the user photo, for apps that post with their own icon: an address or an emoji.
     icon: str = ""
     /// UI markdown, see `text.blood`.
     text: str = ""
@@ -136,6 +145,12 @@ pub struct Conversation {
     has_older: bool = false
     /// Set while looking at an old part of the conversation, so newer messages are missing.
     has_newer: bool = false
+    /// A channel I look at without being in it; it is only listed while it is open.
+    preview: bool = false
+    /// Slack does not let me read it from outside.
+    sealed: bool = false
+    /// Slack's free plan hides what is older.
+    limited: bool = false
     loaded: bool = false
     messages: Vec<Message> = []
 }
@@ -155,6 +170,9 @@ pub struct Hit {
     /// Set when the message lives inside a thread.
     thread_ts: str = ""
     saved: bool = false
+    /// Why it is in the list, such as `mentioned you`.
+    note: str = ""
+    unread: bool = false
 }
 
 pub struct Bookmark { title: str, url: str, emoji: str }
@@ -162,6 +180,23 @@ pub struct ChannelInfo { id: str, name: str, topic: str, members: u64, joined: b
 
 /// What is unread in one conversation. `unread` does not say how many.
 pub struct Count { id: str, last_read: str, latest: str, unread: bool, mentions: u32 }
+
+/// What Slack keeps about how I like things.
+pub struct Settings {
+    muted: Vec<str> = []
+    /// Which quiet conversations the sidebar leaves out: `hide_inactive_channels` and the like, or "".
+    hides: str = ""
+    /// The three reactions offered next to a message, when I chose them.
+    quick: Vec<str> = []
+    /// Emoji I use, most used first.
+    used: Vec<str> = []
+    /// The skin of the emoji I send, 2 to 6; 0 is the yellow one.
+    tone: u32 = 0
+}
+
+/// Unread things in Activity. `dock` leaves out reactions, which do not call for an answer.
+@derive(Copy, Eq)
+pub struct News { all: u32 = 0, dock: u32 = 0 }
 
 @derive(Copy, Eq, std.Json)
 pub enum SectionKind { Stars, Custom, Channels, Dms }

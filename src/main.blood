@@ -41,13 +41,22 @@ fn network(h: Hub) needs { Net, std.tasks.Tasks } {
         let b = fork { live(h) }
         let c = fork { work(h, h.jobs) }
         let d = fork { work(h, h.jobs) }
+        // Pictures are small and mostly waiting: a page of them, such as the emoji, comes in side by side.
         let e = fork { work(h, h.pictures) }
+        let f = fork { work(h, h.pictures) }
+        let g = fork { work(h, h.pictures) }
+        let i = fork { work(h, h.pictures) }
+        let j = fork { work(h, h.pictures) }
         work(h, h.pictures)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
         std.tasks.Task.join_ok(move d)
         std.tasks.Task.join_ok(move e)
+        std.tasks.Task.join_ok(move f)
+        std.tasks.Task.join_ok(move g)
+        std.tasks.Task.join_ok(move i)
+        std.tasks.Task.join_ok(move j)
     }
 }
 
@@ -57,18 +66,23 @@ fn window(h: Hub, signed: bool, spaces: Vec<Team>, move drive: Drive) needs { Ne
     a.w = a.prefs.w.to_f32()
     a.h = a.prefs.h.to_f32()
     a.fonts = load_fonts(h.folder)
+    let version: [u8; 32] = [0u8; 32]
+    let size = Mac.version(mut version)
+    if size > 0 { a.version = std.text.from_utf8_lossy(version[0..size]) }
+    a.mac_dark = Mac.dark() == 1
     if load_snapshot(h.folder) is .Some(s) { a.restore(s.clone()) }
     let (w0, h0) = (a.w, a.h)
     let (x0, y0) = (a.prefs.x, a.prefs.y)
     let place: Option<ui.app.Point> = if a.prefs.display != "" && Mac.origin(mut x0, mut y0, a.prefs.h, a.prefs.display) == 1 { .Some(ui.app.Point { x: x0.to_f32(), y: y0.to_f32() }) } else { .None }
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    r.font(FACE_ITALIC, "/System/Library/Fonts/SFNSItalic.ttf", 0u8)
-    r.font(FACE_BOLD_ITALIC, "/System/Library/Fonts/SFNSItalic.ttf", 3u8)
+    r.font(FACE_ITALIC, "/system/italic")
+    r.font(FACE_BOLD_ITALIC, "/system/bold-italic")
     let going = true
     let driven = drive.steps.len() > 0
     let off_screen = std.sys.Env.arg(0) == .Some("--headless-render")
     let attached = false
+    let pointed: i32 = 0
     // Something changed since the window was last drawn.
     let stale = false
     let ticked = a.now
@@ -76,7 +90,7 @@ fn window(h: Hub, signed: bool, spaces: Vec<Team>, move drive: Drive) needs { Ne
         going = r.next(
             mut a,
             { s, mut sh =>
-                sh.window_with(.Main, title_of(s), ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(w0, h0), initial_origin: place, min: .Some(ui.Size.new(760.0, 480.0)), toolbar: .Unified {} } })
+                sh.window_with(.Main, title_of(s), ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(w0, h0), initial_origin: place, min: .Some(ui.Size.new(760.0, 480.0)), toolbar: .Unified {} }, theme: if s.is_dark() { .Dark } else { .Light } })
                 sh.on_close(.Close)
                 sh.on_quit(.Close)
                 sh.on_change { i => .Window(i) }
@@ -85,16 +99,37 @@ fn window(h: Hub, signed: bool, spaces: Vec<Team>, move drive: Drive) needs { Ne
             { _w, s, mut v => draw(s, mut v) },
             { mut s, move m, mut cmds =>
                 s.now = now_secs()
+                s.ms = std.sys.Clock.now() / 1_000_000
                 // Any click moves the keyboard; give it back to the text box in use.
                 if m.takes_focus() { s.refocus = true }
                 // The Mac reports a clicked notification a moment after the app comes forward.
                 if m is .Window(i) && i.focused { cmds.after(std.time.millis(400), .Poke) }
                 s.update(move m)
                 if s.refocus { s.refocus = false; cmds.focus(box_id(s.focus)) }
+                // Before the next drawing: a taller box takes its room from the messages at once.
+                s.sync()
             },
         )
-        if !attached && Mac.attach() == 1 { attached = true }
+        if !attached && Mac.attach() == 1 {
+            attached = true
+            let side: u64 = 192
+            let rgba = Vec.filled<u8>(side * side * 4, 0)
+            Mac.icon(side.to_u32(), mut rgba)
+            // Never the one unseen for longest, so it stays.
+            let icon = Pic { asked: true, seen: 1 << 60 }
+            let _ = r.with_window(.Main) { mut sh => icon.image = sh.upload_image(rgba, side, side) }
+            a.pics.insert(APP_ICON.clone(), move icon)
+        }
         a.mac_events(mut r)
+        a.play_video()
+        Mac.show_hint()
+        let (px, py) = (0.0f64, 0.0f64)
+        let who: [u8; 64] = [0u8; 64]
+        let long = Mac.peeked(mut who, mut px, mut py)
+        a.look_at(std.text.from_utf8_lossy(who[0..long]), px.to_f32(), py.to_f32())
+        a.lay_caret(mut r)
+        let hand = Mac.pointing()
+        if hand != pointed { pointed = hand; let _ = r.with_window(.Main) { mut sh => let _ = sh.set_cursor(if hand == 1 { .Pointer } else if hand == 2 { .Text } else { .Default }) } }
         // Keeps the loop turning, about once a frame, while a test script runs.
         if driven { Bell.wake(1) }
         let acted = drive.step(mut a, std.sys.Clock.now() / 1_000_000)
@@ -111,6 +146,13 @@ fn window(h: Hub, signed: bool, spaces: Vec<Team>, move drive: Drive) needs { Ne
             if quiet != (a.paused_until() > 0) { stale = true }
         }
         if a.settle(h, mut r) || acted { stale = true }
+        if Mac.visible() == 1 {
+            let (moved, next) = a.animate(std.sys.Clock.now() / 1_000_000)
+            if moved { stale = true }
+            // A new drawing shows them anyway.
+            if a.moving && !stale { a.turn(mut r, true) } else if a.moving { a.turn(mut r, false) }
+            if next > 0 { Bell.wake(next.to_u32()) }
+        }
         // A covered window is only drawn once it shows again; the Mac wakes this loop then.
         if stale && Mac.visible() == 1 {
             stale = false
@@ -135,11 +177,20 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
             .Ok(u) => {
                 if a.is_news(u) { changed = true }
                 match move u {
-                    .Image { url, w, h: ph, rgba } => {
-                        let pic = Pic { asked: true, failed: w == 0, seen: a.frame }
-                        if w > 0 {
-                            let _ = r.with_window(.Main) { mut sh => pic.image = sh.upload_image(rgba, w.to_u64(), ph.to_u64()) }
-                            pic.bytes = w.to_u64() * ph.to_u64() * 4
+                    .Image { url, picture } => {
+                        let fails = if a.pics.get_view_str(url) is .Some(p) { p.fails + 1 } else { 1 }
+                        // 10 seconds, 20, 40... and an hour at most.
+                        let pic = Pic { asked: true, failed: picture is .None, fails, again: a.now + (5i64 << std.num.min(fails, 9).to_i64()), seen: a.frame }
+                        if move picture is .Some(p) {
+                            pic.w = p.w.to_f32()
+                            pic.h = p.h.to_f32()
+                            pic.ends = p.ends.clone()
+                            pic.at = frame_at(p.ends, a.moving_ms)
+                            pic.bytes = p.w.to_u64() * p.h.to_u64() * 4 * p.frames.len()
+                            let _ = r.with_window(.Main) { mut sh => pic.image = sh.upload_image(p.frames[pic.at], p.w.to_u64(), p.h.to_u64()) }
+                            // No room: the ones out of sight are leaving, so soon there is.
+                            if pic.image.is_none() { pic.failed = true; pic.fails = 0; pic.again = a.now + 1; pic.bytes = 0 }
+                            else if p.frames.len() > 1 { pic.frames = std.mem.take(mut p.frames) }
                         }
                         a.pics.insert(url, pic)
                     }
@@ -182,7 +233,11 @@ fn App.perform(mut a: App, h: Hub, move f: Fx, mut r: ui.app.Runner<Win, Msg>) n
         .Reveal(path) => ui.desktop.reveal_file(path) ?? ()
         .Copy(text) => { let _ = r.with_window(.Main) { mut sh => let _ = sh.clipboard_write(text) } }
         .Paste(pane) => a.paste(pane, mut r)
-        .Notify { id, title, body } => ui.desktop.notify(ui.desktop.Notification { title, body, identifier: .Some(id) }) ?? ()
+        .About => Mac.about("Version ${a.version}\nBlood $BLOOD", "$ABOUT\n\nAuthor: Nicola Spadari\nMIT License")
+        .Notify { id, title, body } => {
+            if a.prefs.notify_sound { Mac.sound() }
+            ui.desktop.notify(ui.desktop.Notification { title, body, identifier: .Some(id) }) ?? ()
+        }
         .Dismiss(ids) => { for id in ids { ui.desktop.dismiss_notification(id) ?? () } }
         .SignIn => Mac.sign_in()
         .SignOut => { forget_saved(h.folder); Mac.sign_out() }
@@ -233,6 +288,8 @@ fn App.paste(mut a: App, pane: Pane, mut r: ui.app.Runner<Win, Msg>) needs { ui.
     if text is .Some(s) {
         a.with_box(pane) { mut b => b.insert(s) }
         a.suggest(pane)
+        a.lit = a.ms
+        a.sync()
         r.invalidate(.Main)
         r.wake_now()
     }
@@ -242,24 +299,81 @@ fn App.paste(mut a: App, pane: Pane, mut r: ui.app.Runner<Win, Msg>) needs { ui.
 
 const PICTURE_LIMIT: u64 = 48_000_000
 
+/// The window has room for 1024; the rest is for the ones that come in together.
+const MOST_PICTURES: u64 = 700
+
+/// Puts the caret where the text box in use has it. It starts to blink again after every key.
+fn App.lay_caret(mut a: App, mut r: ui.app.Runner<Win, Msg>) needs { Mac } {
+    let at = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let covered = a.focus != .Field && !(a.popup is .None) || a.peek_open || a.dragging
+    if a.focused && a.signed && !covered {
+        let ix = r.find_slot(.Main) ?? return
+        if move r.take_slot(ix) is .Some(slot) {
+            for k in 0..COMPOSER_LINES {
+                if slot.session.scene.rect_of(box_id(a.focus).index(k).child("caret").child("c")) is .Some(c) { at = c; break }
+            }
+            r.restore_slot(ix, move slot)
+        }
+    }
+    let now = Caret { x: at.x, y: at.y, w: at.w, lit: a.lit, dark: a.is_dark() }
+    if now == a.caret_now { return }
+    a.caret_now = now
+    Mac.caret(at.x.to_f64(), at.y.to_f64(), at.w.to_f64(), at.h.to_f64(), if a.is_dark() { 1 } else { 0 })
+}
+
+/// Puts the moving pictures on screen at their frame of now. Nothing else changes, so the last drawing is shown again
+/// instead of making a new one.
+fn App.turn(mut a: App, mut r: ui.app.Runner<Win, Msg>, show: bool) needs { ui.WindowHost } {
+    let due: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    for p in a.pics.values_view() {
+        let at = frame_at(p.ends, a.moving_ms)
+        if p.frames.len() > 1 && p.seen == a.frame && at != p.at { due.push((k, at)) }
+        k += 1
+    }
+    if due.len() == 0 { return }
+    let _ = r.with_window(.Main) { mut sh =>
+        for d in due { let p = a.pics.values_view()[d.0]; let _ = sh.replace_image(p.image, p.frames[d.1], p.w.to_u64(), p.h.to_u64()) }
+    }
+    for d in due { a.pics.with_value_mut(d.0) { mut p => p.at = d.1 } }
+    if !show { return }
+    let ix = r.find_slot(.Main) ?? return
+    if move r.take_slot(ix) is .Some(slot) {
+        let _ = slot.sh.present(mut slot.session.scene, .Paint, false)
+        r.restore_slot(ix, move slot)
+    }
+}
+
 fn App.want(mut a: App, url: str, px: u32) {
     if url == "" { return }
     if a.pics.index_of_str_opt(url) is .Some(i) {
         let frame = a.frame
-        a.pics.with_value_mut(i) { mut p => p.seen = frame }
-        return
-    }
-    a.pics.insert(url.clone(), Pic { asked: true, seen: a.frame })
-    a.out.push(.FetchImage { url: url.clone(), max_px: px })
+        let now = a.now
+        let retry = false
+        a.pics.with_value_mut(i) { mut p =>
+            p.seen = frame
+            retry = p.failed && now >= p.again
+            if retry { p.failed = false }
+        }
+        if !retry { return }
+    } else { a.pics.insert(url.clone(), Pic { asked: true, seen: a.frame }) }
+    // Sizes are for a Retina display. On the others a picture twice as large looks grainy once the screen shrinks it.
+    a.out.push(.FetchImage { url: url.clone(), max_px: if a.scale > 0.0 && a.scale < 1.5 { px / 2 } else { px } })
 }
 
 fn App.want_face(mut a: App, id: str) {
-    let url = if a.users.get_view_str(id) is .Some(u) { u.avatar.clone() } else { "" }
+    let url = if a.users.get_view_str(id) is .Some(u) { u.photo(false) } else { "" }
     a.want(url, 72)
+    let mood = if a.users.get_view_str(id) is .Some(u) { u.status_emoji.clone() } else { "" }
+    a.want_emoji(mood)
 }
 
 fn App.want_emoji(mut a: App, shown: str) {
     if shown.starts_with(":") { let url = a.custom.get_cloned_str(shown.trim_matches(":")) ?? ""; a.want(url, 64) }
+}
+
+fn App.want_icon(mut a: App, m: Message) {
+    if m.icon.contains("://") { a.want(m.icon, 72) } else if m.icon != "" { a.want_emoji(m.icon) } else { a.want_face(m.user_id) }
 }
 
 /// Asks for the pictures the next frame shows and does not have yet.
@@ -275,17 +389,22 @@ fn App.want_pictures(mut a: App) {
     if a.popup is .NewMessage { peers.append_move(a.people()) }
     for s in a.main.items { peers.push(s.user_id.clone()) }
     for s in a.reply.items { peers.push(s.user_id.clone()) }
-    for h in a.hits { peers.push(h.message.user_id.clone()) }
+    for h in a.hits { a.want_icon(h.message) }
     for h in a.pins { peers.push(h.message.user_id.clone()) }
     if a.right == .Details(.Members) { for id in a.members.get_cloned_str(a.active) ?? [] { if peers.len() < 200 { peers.push(id.clone()) } } }
     if a.find(a.active) is .Some(i) { for id in a.chans[i].members { if peers.len() < 200 { peers.push(id.clone()) } } }
     for p in peers { a.want_face(p) }
+    if a.peek != "" { let id = a.peek.clone(); a.want_face(id) }
     if a.right is .Profile(id) {
-        let url = if a.users.get_view_str(id) is .Some(u) { u.avatar_large.clone() } else { "" }
+        a.want_face(id)
+        let url = if a.users.get_view_str(id) is .Some(u) { u.photo(true) } else { "" }
         a.want(url, 512)
     }
     if a.popup is .Viewer { file } { let url = file.full.url.clone(); a.want(url, 1600) }
-    if a.popup is .Emoji { .. } { for k in 0..std.num.min(a.emoji_items.len(), 200) { let e = emoji_for(a.emoji_items[k]); a.want_emoji(e) } }
+    if a.popup is .Emoji { .. } {
+        let top = (a.lists[EMOJI_LIST.to_u64()] / 40.0).to_u64() * EMOJI_COLS
+        for k in std.num.min(top, a.emoji_items.len())..std.num.min(top + EMOJI_COLS * 12, a.emoji_items.len()) { let e = emoji_for(a.emoji_items[k]); a.want_emoji(e) }
+    }
     let i = a.find(a.active) ?? return
     if a.screen is .Channel { a.want_rows(a.feed.list.shown(), i, false) }
     if a.right is .Thread(_) { a.want_rows(a.thread.list.shown(), i, true) }
@@ -299,7 +418,7 @@ fn App.want_rows(mut a: App, at: ui.ListAt, i: u64, thread: bool) {
         let count = if thread { a.replies.len() } else { a.chans[i].messages.len() }
         if !kind || ix >= count { continue }
         let m = if thread { a.replies[ix].clone() } else { a.chans[i].messages[ix].clone() }
-        if m.icon != "" { a.want(m.icon, 72) } else { a.want_face(m.user_id) }
+        a.want_icon(m)
         for u in m.reply_users { a.want_face(u) }
         for f in m.files { if f.thumb.ok() { a.want(f.thumb.url, 720) } }
         for x in m.attachments { if x.image.ok() { a.want(x.image.url, 720) } }
@@ -317,9 +436,14 @@ fn App.want_rows(mut a: App, at: ui.ListAt, i: u64, thread: bool) {
 
 /// Drops the pictures that have been off screen longest once they take too much memory.
 fn App.evict(mut a: App, mut dropped: Vec<ui.ImageId>) {
+    if a.rescaled {
+        a.rescaled = false
+        for url in a.pics.keys() { if url != APP_ICON { if a.pics.remove(url) is .Some(p) { dropped.push(p.image) } } }
+    }
     let total: u64 = 0
-    for p in a.pics.values_view() { total += p.bytes }
-    while total > PICTURE_LIMIT {
+    let held: u64 = 0
+    for p in a.pics.values_view() { total += p.bytes; if p.bytes > 0 { held += 1 } }
+    while total > PICTURE_LIMIT || held > MOST_PICTURES {
         let oldest: Option<u64> = .None
         let seen = a.frame
         let k: u64 = 0
@@ -329,7 +453,7 @@ fn App.evict(mut a: App, mut dropped: Vec<ui.ImageId>) {
         }
         let at = oldest ?? return
         let url = a.pics.keys_view()[at].clone()
-        if a.pics.remove(url) is .Some(p) { total -= p.bytes; dropped.push(p.image) }
+        if a.pics.remove(url) is .Some(p) { total -= p.bytes; held -= 1; dropped.push(p.image) }
     }
 }
 
@@ -352,19 +476,52 @@ fn App.mac_events(mut a: App, mut r: ui.app.Runner<Win, Msg>) needs { Mac, ui.Wi
                 let _ = sh.post_event(ui.engine.EV_UP, 1 << ui.engine.BUTTON_SHIFT, -1600, -1600)
             }
         } else {
-            if kind == 2 { a.update(.Dropped { files: std.text.from_utf8_lossy(buf[0..n]).lines(), x: x.to_f32() }) }
+            if kind == 5 { a.update(.Pop(.Settings(.Status))) } else if kind == 6 { a.update(.About) }
+            else if kind == 2 { a.update(.Dropped { files: std.text.from_utf8_lossy(buf[0..n]).lines(), x: x.to_f32() }) }
             else { a.update(.Dragging(kind == 3)) }
             r.invalidate(.Main)
             r.wake_now()
         }
     }
     a.denied = Mac.denied() == 1
+    let dark = Mac.dark() == 1
+    if dark != a.mac_dark {
+        a.mac_dark = dark
+        r.invalidate(.Main)
+        r.wake_now()
+    }
+    // Numbers set before the permission were lost.
+    let allowed = Mac.allowed() == 1
+    if allowed && !a.allowed { a.badge = "?"; a.update_badge() }
+    a.allowed = allowed
     let clicked = ui.desktop.poll_notification_click() ?? .None
     if clicked is .Some(id) {
         Mac.activate()
         a.update(.Notified(id))
         r.invalidate(.Main)
         r.wake_now()
+    }
+}
+
+/// Keeps the player over the window in step with the viewer.
+fn App.play_video(mut a: App) needs { Mac } {
+    let want = FileInfo {}
+    if a.popup is .Viewer { file } { if file.video != "" { want = file.clone() } }
+    if want.video != a.playing {
+        a.playing = want.video.clone()
+        if a.playing == "" { Mac.player_stop() } else { Mac.player_open(want.video, if want.embed { 1 } else { 0 }) }
+    }
+    if a.playing == "" { return }
+    let (w, h) = a.viewer_size(want)
+    Mac.player_place(((a.w - w) / 2.0).to_f64(), ((a.h - h - VIEWER_BAR) / 2.0).to_f64(), w.to_f64(), h.to_f64())
+    let state = Mac.player_state()
+    if state < 3 { return }
+    a.playing = ""
+    Mac.player_stop()
+    a.close_popup()
+    if state == 3 {
+        a.say("This video does not play here. Opening it in the browser", false)
+        if is_openable_url(want.permalink) { a.fx.push(.Open(want.permalink.clone())) }
     }
 }
 
@@ -375,7 +532,7 @@ fn App.play(a: App, e: str, mut r: ui.app.Runner<Win, Msg>) needs { Mac, ui.Wind
     if p[0] == "dump" {
         let ups = [match u { .Path(x) => x.clone(), .Bytes { name, .. } => name.clone() } for u in a.main.uploads]
         let menu = if a.popup is .MessageMenu { .. } { "message" } else if a.popup is .ChannelMenu { id } { id.clone() } else { "none" }
-        std.sys.Stdio.eprintln("DUMP active=${a.active} stick=${a.feed.stick} offset=${ui.engine.points(a.feed.list.offset())} menu=$menu at=${a.menu_x},${a.menu_y} uploads=${std.text.join(ups, ",")} box=${a.main.box.text} selected=${a.selected()}")
+        std.sys.Stdio.eprintln("DUMP active=${a.active} stick=${a.feed.stick} offset=${ui.engine.points(a.feed.list.offset())} menu=$menu at=${a.menu_x},${a.menu_y} uploads=${std.text.join(ups, ",")} box=${a.main.box.text} selected=${a.selected()} hand=${Mac.pointing()}")
         return
     }
     if p[0] == "shot" { let _ = r.with_window(.Main) { mut sh => let _ = sh.screenshot(p[1]) }; return }

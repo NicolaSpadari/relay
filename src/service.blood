@@ -39,14 +39,22 @@ pub enum Cmd {
     LoadMembers { id: str }
     Download { url: str, name: str }
     FetchImage { url: str, max_px: u32 }
+    /// What was written around one day, counted from 1970.
+    LoadDay { id: str, day: i64 }
+    LoadNewer { id: str, after: str }
+    /// A channel I am not in, to show it at `ts` when there is one; `url` is for the browser when Slack does not tell about it.
+    LookIn { id: str, ts: str, thread: str, url: str }
     /// People whose presence to follow; replaces the ones before.
     Watch { users: Vec<str> }
     /// Tells the others that I am writing.
     Typing { id: str, parent: str }
+    /// Everything in a thread has been seen.
+    MarkThread { id: str, parent: str, ts: str }
     /// What is unread, everywhere at once.
     LoadCounts
     Star { id: str, add: bool }
     Mute { id: str, on: bool }
+    SetTone(u32)
     SetStatus { emoji: str, text: str, expires: i64 }
     SetAway { away: bool }
     /// Minutes to pause notifications; 0 resumes.
@@ -78,7 +86,8 @@ pub enum Update {
     /// Read here or on another device.
     Marked { id: str, ts: str, unread: u32, mentions: u32 }
     Sections(Vec<Section>)
-    Muted(Vec<str>)
+    Settings(Settings)
+    News(News)
     Starred { id: str, on: bool }
     Typing { id: str, user: str }
     /// A notification that Slack has already decided to show.
@@ -87,6 +96,16 @@ pub enum Update {
     ChannelLoaded { id: str, messages: Vec<Message>, opened: bool, has_older: bool }
     AroundLoaded { id: str, messages: Vec<Message>, has_older: bool, has_newer: bool }
     OlderLoaded { id: str, messages: Vec<Message>, has_older: bool }
+    NewerLoaded { id: str, messages: Vec<Message>, has_newer: bool }
+    /// The answer to `LookIn`.
+    Found { channel: Conversation, ts: str, thread: str }
+    Elsewhere(str)
+    /// A channel that can only be read from inside.
+    Sealed(str)
+    /// Shows one message of the conversation on screen.
+    JumpTo { id: str, ts: str }
+    /// Slack's free plan hides the older messages of this one.
+    Limited(str)
     ThreadLoaded { id: str, parent: Option<Message>, parent_id: str, replies: Vec<Message> }
     Received { id: str, message: Message }
     Changed { id: str, message: Message }
@@ -102,8 +121,8 @@ pub enum Update {
     Channels(Vec<ChannelInfo>)
     CustomEmoji(Map<str, str>)
     Downloaded(str)
-    /// Straight RGBA; `w` is 0 when the picture could not be loaded.
-    Image { url: str, w: u32, h: u32, rgba: Vec<u8> }
+    /// Nothing when the picture could not be loaded.
+    Image { url: str, picture: Option<Picture> }
     OpenConversation { id: str }
     /// Unix times: manual pause end, and the next scheduled quiet window (0 = none).
     Dnd { snoozed_until: i64, start: i64, end: i64 }
@@ -124,8 +143,36 @@ extern service Mac {
     fn frame(mut x: f64, mut y: f64, mut w: f64, mut h: f64, mut display: [u8]) -> i32 = "relay_mac_frame";
     fn origin(mut x: f64, mut y: f64, h: f64, display: [u8]) -> i32 = "relay_mac_origin";
     fn visible() -> i32 = "relay_mac_visible";
+    /// 1 when macOS lets the app show notifications and a number in the Dock.
+    fn allowed() -> i32 = "relay_mac_notifications_allowed";
+    /// The words next to the pointer; the last ones of a frame count.
+    fn hint(text: [u8]) = "relay_mac_hint";
+    /// The person whose name is under the pointer.
+    fn peek(id: [u8]) = "relay_mac_peek";
+    fn peeked(mut out: [u8], mut x: f64, mut y: f64) -> u64 = "relay_mac_peeked";
+    fn show_hint() = "relay_mac_show_hint";
+    /// Something under the pointer does something with a click.
+    fn point(on: i32) = "relay_mac_point";
+    /// Shows the caret there, or nowhere without a width. The Mac makes it blink, so the window is not drawn for it.
+    fn caret(x: f64, y: f64, w: f64, h: f64, dark: i32) = "relay_mac_caret";
+    /// The window was drawn to its end: what `hint` and `point` said now counts.
+    fn drawn() = "relay_mac_drawn";
+    fn pointing() -> i32 = "relay_mac_pointing";
     fn denied() -> i32 = "relay_mac_notifications_denied";
     fn activate() = "relay_mac_activate";
+    fn dark() -> i32 = "relay_mac_dark";
+    fn sound() = "relay_mac_sound";
+    fn about(text: [u8], about: [u8]) = "relay_mac_about";
+    /// The version in the bundle; 0 letters for the bare program.
+    fn version(mut out: [u8]) -> u64 = "relay_mac_version";
+    /// The app's icon, `side` pixels wide, straight RGBA.
+    fn icon(side: u32, mut out: [u8]) = "relay_mac_icon";
+    /// Plays a video over the window; `page` is 1 for a page to embed.
+    fn player_open(address: [u8], page: i32) = "relay_player_open";
+    fn player_place(x: f64, y: f64, w: f64, h: f64) = "relay_player_place";
+    fn player_stop() = "relay_player_stop";
+    /// 3 when it can't be played, 4 after the escape key.
+    fn player_state() -> i32 = "relay_player_state";
     fn sign_in() = "relay_sign_in";
     fn sign_out() = "relay_sign_out";
     fn switch(team: [u8]) = "relay_switch";

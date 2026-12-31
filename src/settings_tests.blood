@@ -1,0 +1,60 @@
+namespace relay
+
+test "a theme is chosen, or follows the Mac" {
+    let a = App {}
+    assert a.is_dark()
+    a.update(.Set(.Look(.Light)))
+    assert !a.is_dark()
+    a.update(.Set(.Look(.System)))
+    a.mac_dark = false
+    assert !a.is_dark()
+    a.mac_dark = true
+    assert a.is_dark()
+}
+
+test "quiet conversations follow Slack until told otherwise" {
+    let a = App { settings: Settings { hides: "hide_read_channels" } }
+    assert a.hides() == "hide_read_channels"
+    a.update(.Set(.Quiet(.Show)))
+    assert a.hides() == ""
+    a.update(.Set(.Quiet(.Month)))
+    assert a.hides() == "hide_inactive_channels"
+}
+
+test "rows leave the top of the sidebar and come back" {
+    let a = App {}
+    let before = side_items(a, []).len()
+    a.update(.Set(.Nav { row: "files", on: false }))
+    a.update(.Set(.Nav { row: "files", on: false }))
+    assert !a.shows("files") && a.shows("later") && side_items(a, []).len() == before - 1
+    a.update(.Set(.Nav { row: "files", on: true }))
+    assert a.shows("files") && a.prefs.nav_hidden.len() == 0
+}
+
+test "older preferences keep what they had" {
+    let p = std.json.decode<Prefs>(r#"{"last_channel":"C1","notifications_off":true}"#) ?? Prefs {}
+    assert p.last_channel == "C1" && p.notifications_off && p.look == .Dark && p.notify_text && !p.notify_sound && p.quiet == .Slack && p.animate_emoji
+    p.look = .Light
+    p.nav_hidden = ["files"]
+    let again = std.json.decode<Prefs>(std.json.encode(p)) ?? Prefs {}
+    assert again.look == .Light && again.nav_hidden == ["files"]
+}
+
+test "a notification can keep its text to itself, and choosing a status leaves the settings open" {
+    let a = App { popup: .Settings(.Status), prefs: Prefs { notify_text: false } }
+    a.notify("C1", "1.0", "", "Ada", "a secret")
+    assert a.fx.len() == 1
+    if a.fx[0] is .Notify { body, .. } { assert body == "New message" } else { assert false }
+    a.update(.Snooze(30))
+    assert a.popup == .Settings(.Status)
+    a.popup = .Me
+    a.update(.Snooze(30))
+    assert a.popup == .None
+}
+
+test "About tells the Blood of the manifest" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood") ?? ""
+        assert manifest.contains("toolchain: \"$BLOOD\"")
+    }
+}

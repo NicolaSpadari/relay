@@ -246,7 +246,7 @@ pub enum PartKind {
     Huddle
     AttHead(str)
     AttTitle { lines: Vec<Line> }
-    /// `file` is the file to open, or -1 for a link preview.
+    /// `file` is the file to open; -1, -2... are the previews of the first link, the second...
     Picture { url: str, w: f32, h: f32, file: i64 }
     FileCard { file: u64 }
     /// Pictures side by side: files `from..to`.
@@ -259,7 +259,7 @@ pub enum PartKind {
 pub struct Part { kind: PartKind, h: f32, gap: f32 = 4.0, bar: Option<u32> = .None }
 
 @derive(Eq)
-pub enum RowKind { Intro, Older, Date(str), New, Message, ThreadCount(u32), Newer }
+pub enum RowKind { Intro, Limit, Older, Date(str), New, Message, ThreadCount(u32), Newer }
 
 pub struct Row {
     /// Changes whenever anything that is drawn in the row changes.
@@ -322,8 +322,9 @@ pub fn message_parts(f: Fonts, m: Message, compact: bool, custom: Map<str, str>,
     else if m.text != "" { text_parts(f, m.text, custom, w, .None, mut out) }
     if m.edited { out.push(Part { h: 14.0, gap: 1.0, kind: .Edited }) }
     if m.interactive { out.push(Part { h: 18.0, kind: .Interactive }) }
-    for a in m.attachments {
-        let bar: Option<u32> = .Some(a.color)
+    for i in 0..m.attachments.len() {
+        let a = m.attachments[i]
+        let bar: Option<u32> = if a.color == NO_BAR { .None } else { .Some(a.color) }
         let aw = (if w > 620.0 { 620.0 } else { w }) - 14.0
         let head = if a.service != "" && a.author != "" { "${a.service} · ${a.author}" } else { first_of(a.service, a.author, "") }
         if head != "" { out.push(Part { h: 18.0, bar, kind: .AttHead(f.fit(SMALL, head, aw)) }) }
@@ -334,7 +335,7 @@ pub fn message_parts(f: Fonts, m: Message, compact: bool, custom: Map<str, str>,
         if a.text != "" { text_parts(f, a.text, custom, aw, bar, mut out) }
         if a.image.ok() {
             let (iw, ih) = fit_size(a.image, if aw < 360.0 { aw } else { 360.0 }, 240.0)
-            out.push(Part { h: ih, bar, kind: .Picture { url: a.image.url.clone(), w: iw, h: ih, file: -1 } })
+            out.push(Part { h: ih, bar, kind: .Picture { url: a.image.url.clone(), w: iw, h: ih, file: -1 - i.to_i64() } })
         }
     }
     file_parts(m, w, mut out)
@@ -413,7 +414,7 @@ pub fn Message.revision(m: Message, compact: bool) -> u64 {
     h = std_mix(h, m.reply_count.to_u64())
     for r in m.reactions { h = std_mix(hash_text(h, r.kind), r.count.to_u64() * 2 + if r.mine { 1 } else { 0 }) }
     for f in m.files { h = hash_text(h, f.id) }
-    for a in m.attachments { h = hash_text(hash_text(h, a.title), a.text) }
+    for a in m.attachments { h = hash_text(hash_text(hash_text(h, a.title), a.text), a.image.url) }
     if m.huddle is .Some(x) { h = std_mix(h, x.participants.len() * 2 + if x.active { 1 } else { 0 }) }
     std_mix(h, (if m.edited { 1u64 } else { 0 }) + match m.state { .Sent => 0u64, .Pending => 2, .Failed => 4 })
 }
