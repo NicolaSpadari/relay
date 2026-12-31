@@ -17,6 +17,10 @@ Channels, threads and messages, and nothing in the way.
 
 </div>
 
+> [!WARNING]
+> Relay is a work in progress, made mainly for personal use. Expect bugs and missing features: huddles, canvases, lists and
+> workflows only open in the browser, and messages can't be scheduled yet.
+
 ## Why
 
 A chat stays open all day: it should start at once, stay small and keep out of sight. Relay draws its own window on the
