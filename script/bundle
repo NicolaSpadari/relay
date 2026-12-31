@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Builds and signs dist/Relay.app, then packs it as a .zip next to it.
+# With --install, also replaces /Applications/Relay.app and starts it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+app="dist/Relay.app"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+"$HOME/.blood/bin/blood" build relay.main -o "$app/Contents/MacOS/relay"
+cp LICENSE "$app/Contents/Resources/"
+{
+  cat "$HOME"/.blood/default/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt}
+  for f in assets/licenses/*; do printf '\n\n== %s\n\n' "$(basename "$f" .txt)"; cat "$f"; done
+} > "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
+
+clang -fobjc-arc -framework AppKit script/app-icon.m -o "$work/app-icon"
+"$work/app-icon" "$work/relay.iconset"
+iconutil -c icns "$work/relay.iconset" -o "$app/Contents/Resources/relay.icns"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.nicolaspadari.relay</string>
+  <key>CFBundleName</key><string>Relay</string>
+  <key>CFBundleDisplayName</key><string>Relay</string>
+  <key>CFBundleExecutable</key><string>relay</string>
+  <key>CFBundleIconFile</key><string>relay</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 Nicola Spadari</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+plutil -lint -s "$app/Contents/Info.plist"
+
+# A stable identity keeps the access to the Keychain and the notification permission across builds.
+identity=$(security find-identity -v -p codesigning | awk 'NR == 1 && $2 ~ /^[0-9A-F]+$/ { print $2 }')
+codesign --force --options runtime --sign "${identity:--}" "$app"
+codesign --verify --strict "$app"
+
+ditto -c -k --keepParent "$app" "$app.zip"
+echo "$app $version: $(du -sh "$app" | cut -f1 | tr -d ' ')"
+
+if [[ ${1:-} == --install ]]; then
+  pkill -x relay || true
+  rm -rf /Applications/Relay.app
+  cp -R "$app" /Applications/
+  open /Applications/Relay.app
+fi

@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""A fake Slack on this Mac, with made-up people and channels, to try the real app without an account.
+
+    script/demo BINARY [--drive STEPS_FILE] [--signed-out] [-- ARGS...]
+
+Runs in a temporary HOME, so the sign-in and the settings of the user are not involved. Without BINARY it only serves.
+The calls it gets are written to `target/demo.log`.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+LOG = ROOT / "target/demo.log"
+ME = "U1"
+START = int(time.time())
+
+PEOPLE = {
+    # id: (handle, name, title, status emoji, status text, photo color)
+    "U1": ("ada", "Ada Park", "Design lead", ":palm_tree:", "Back on Monday", (0x5B, 0x7C, 0xFA)),
+    "U2": ("grace", "Grace Lind", "Engineer", "", "", (0xE0, 0x6C, 0x75)),
+    "U3": ("linus", "Linus Moreau", "Engineer", ":headphones:", "Focus time", (0x4F, 0xB0, 0x8A)),
+    "U4": ("margaret", "Margaret Osei", "Product", "", "", (0xD1, 0x9A, 0x4B)),
+    "U5": ("ken", "Ken Tanaka", "Support", ":house_with_garden:", "Working from home", (0xA0, 0x7C, 0xD8)),
+    "U6": ("deploys", "Deploys", "", "", "", (0x44, 0x4A, 0x55)),
+}
+
+# id: (name, private, topic, members)
+CHANNELS = {
+    "C1": ("general", False, "Company news and small talk", ["U1", "U2", "U3", "U4", "U5"]),
+    "C2": ("design", False, "Reviews on Tuesday", ["U1", "U2", "U4"]),
+    "C3": ("storefront", False, "The shop, version 4", ["U1", "U2", "U3", "U4"]),
+    "C4": ("releases", False, "What went out and when", ["U1", "U2", "U3", "U6"]),
+    "C5": ("roadmap", True, "Next quarter", ["U1", "U4"]),
+    "C6": ("random", False, "", ["U1", "U2", "U3", "U5"]),
+    "C7": ("support", False, "Questions from customers", ["U1", "U5"]),
+}
+DMS = {"D1": "U1", "D2": "U2", "D3": "U3", "D4": "U4", "D5": "U5"}
+GROUPS = {"G1": ("mpdm-ada--grace--linus-1", ["U1", "U2", "U3"])}
+NOT_MINE = {"C8": ("books", "What are you reading?", 12), "C9": ("cycling", "Rides on Sunday", 31)}
+
+# channel: [(minutes ago, person, text, extra)]
+TALK = {
+    "C1": [
+        (3000, "U4", "Welcome to the new week! The plan is pinned.", {}),
+        (1510, "U5", "The support page is live: <https://example.com/help|Help center>", {}),
+        (190, "U2", "Lunch at 12:30?", {"reactions": [("+1", ["U1", "U3", "U4"]), ("pizza", ["U5"])]}),
+        (185, "U3", "_Yes!_ Same place", {}),
+    ],
+    "C2": [
+        (1700, "U4", "Can we look at the *empty states* before Thursday?", {}),
+        (1690, "U1", "Sure, I have a first draft", {"files": ["F1"]}),
+        (1688, "U1", "Three things are still open:\n• the title\n• the picture\n• what the button says", {}),
+        (240, "U2", "The new icons are in the library :tada:", {"reactions": [("tada", ["U1", "U4"]), ("shipit", ["U3"])]}),
+    ],
+    "C3": [
+        (2900, "U3", "The cart now keeps its items across devices", {}),
+        (1450, "U2", "<@U1> could you check the spacing on the checkout page?", {}),
+        (1440, "U1", "Looks good on my side. I left two notes", {"thread": [
+            (1430, "U2", "Fixed the first one"),
+            (1420, "U1", "Thank you! The second one can wait"),
+            (95, "U2", "Done too, it was a one line change"),
+        ]}),
+        (130, "U4", "What is left before we can ship?", {}),
+        (128, "U3", "Only this:\n```\nlet total = lines.sum { l => l.price * l.count }\n```", {}),
+        (126, "U3", "It rounds once per order now, see `round_order`", {}),
+        (60, "U2", "> What is left before we can ship?\nNothing on my list", {"reactions": [("rocket", ["U1", "U3", "U4"])]}),
+        (12, "U4", "Then let's ship it today :rocket:", {"files": ["F2", "F3"]}),
+        (9, "U3", "<!here> the release starts in ten minutes", {}),
+    ],
+    "C4": [
+        (1500, "U6", "", {"attachments": [{"color": "2BAC76", "title": "storefront v4.1.0", "title_link": "https://example.com/releases/4.1.0", "text": "12 changes, 3 authors"}]}),
+        (20, "U6", "", {"attachments": [{"color": "ECB22E", "title": "storefront v4.2.0", "title_link": "https://example.com/releases/4.2.0", "text": "Waiting for approval"}]}),
+    ],
+    "C5": [(4000, "U4", "Draft for next quarter", {}), (900, "U4", "Added the dates", {})],
+    "C6": [(700, "U5", "A heron landed on my balcony this morning", {"files": ["F3"]}), (640, "U2", "🦢", {})],
+    "C7": [(300, "U5", "Two people asked for a dark theme", {})],
+    "D1": [(5000, "U1", "Remember: water the plants", {})],
+    "D2": [(100, "U2", "Do you have five minutes?", {}), (96, "U1", "Yes, call me", {}), (15, "U2", "Thanks for the review!", {})],
+    "D3": [(1300, "U3", "The build is green again", {})],
+    "D4": [(2000, "U1", "Slides are ready", {}), (1990, "U4", "Perfect", {})],
+    "D5": [],
+    "G1": [(600, "U3", "Who takes the demo on Friday?", {}), (590, "U2", "I can", {})],
+}
+UNREAD = {"C3": 9, "C7": 300, "D2": 15}
+FILES = {"F1": ("empty-states.png", 960, 600), "F2": ("checkout.png", 1200, 720), "F3": ("balcony.png", 800, 600), "F4": ("notes.pdf", 0, 0)}
+
+
+def stamp(minutes_ago, step=0):
+    return f"{START - minutes_ago * 60}.{step:06d}"
+
+
+def png(width, height, color):
+    """A soft diagonal gradient over `color`, or two flat shapes for the larger pictures."""
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            light = 0.75 + 0.5 * (x / width + y / height) / 2
+            if width > 200 and (0.08 < x / width < 0.36 and 0.15 < y / height < 0.85 or 0.42 < x / width < 0.92 and 0.15 < y / height < 0.3):
+                light += 0.35
+            rows += bytes(min(255, int(c * light)) for c in color)
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    head = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
+
+
+class Slack:
+    """The state and the answers. `base` is where this server is reached."""
+
+    def __init__(self, base, log=None):
+        self.base = base
+        self.log = log
+        self.lock = threading.RLock()
+        self.sockets = []
+        self.pictures = {}
+        self.unknown = []
+        self.muted = {"C6"}
+        self.saved = [("C3", stamp(1440)), ("C1", stamp(1510)), ("C3", stamp(95, 3))]
+        self.pinned = {"C3": [stamp(130)], "C1": [stamp(3000)]}
+        self.stars = ["C3", "D2"]
+        self.joined = set(CHANNELS)
+        self.read = {}
+        self.uploads = {}
+        self.messages = {}
+        for channel, talk in TALK.items():
+            self.messages[channel] = []
+            for minutes, user, text, extra in talk:
+                self.put(channel, self.message(user, text, stamp(minutes), extra))
+                parent = stamp(minutes)
+                for step, (ago, who, reply) in enumerate(extra.get("thread", []), 1):
+                    self.put(channel, {**self.message(who, reply, stamp(ago, step), {}), "thread_ts": parent, "parent_user_id": user})
+            last = [m["ts"] for m in self.messages[channel] if "thread_ts" not in m or m["thread_ts"] == m["ts"]]
+            before = [ts for ts in last if ts < stamp(UNREAD[channel])] if channel in UNREAD else last
+            self.read[channel] = before[-1] if before else "0000000000.000000"
+
+    # -- Pieces of answers --
+
+    def picture(self, name, width, height, color):
+        with self.lock:
+            if name not in self.pictures:
+                self.pictures[name] = png(width, height, color)
+        return self.pictures[name]
+
+    def user(self, ident):
+        handle, name, title, emoji, status, _ = PEOPLE[ident]
+        photo = f"{self.base}/pictures/{ident}"
+        return {
+            "id": ident, "team_id": "T1", "name": handle, "real_name": name, "deleted": False, "is_bot": ident == "U6",
+            "tz_label": "Central European Time", "tz_offset": 3600,
+            "profile": {"display_name": name, "real_name": name, "title": title, "status_emoji": emoji, "status_text": status,
+                        "image_48": f"{photo}-72.png", "image_72": f"{photo}-72.png", "image_192": f"{photo}-192.png", "image_512": f"{photo}-192.png"},
+        }
+
+    def file(self, ident):
+        name, width, height = FILES.get(ident) or self.uploads[ident]
+        url = f"{self.base}/pictures/{ident}.png"
+        out = {"id": ident, "name": name, "title": name, "size": 48213, "user": "U2", "created": START - 7000, "mode": "hosted",
+               "permalink": f"https://acme.slack.com/files/{ident}", "url_private": url, "url_private_download": url,
+               "mimetype": "image/png" if width else "application/pdf", "pretty_type": "PNG" if width else "PDF"}
+        if width:
+            out |= {"original_w": width, "original_h": height}
+            for size in (360, 480, 720, 1024):
+                scale = min(1, size / max(width, height))
+                out |= {f"thumb_{size}": url, f"thumb_{size}_w": int(width * scale), f"thumb_{size}_h": int(height * scale)}
+        return out
+
+    def message(self, user, text, ts, extra):
+        out = {"type": "message", "user": user, "text": text, "ts": ts, "team": "T1"}
+        if user == "U6":
+            out |= {"bot_id": "B1", "username": "Deploys", "subtype": "bot_message"}
+        if "files" in extra:
+            out["files"] = [self.file(f) for f in extra["files"]]
+        if "attachments" in extra:
+            out["attachments"] = extra["attachments"]
+        if "reactions" in extra:
+            out["reactions"] = [{"name": n, "users": list(u), "count": len(u)} for n, u in extra["reactions"]]
+        return out
+
+    def put(self, channel, message):
+        self.messages[channel].append(message)
+        self.messages[channel].sort(key=lambda m: float(m["ts"]))
+        return message
+
+    def find(self, channel, ts):
+        return next((m for m in self.messages.get(channel, []) if m["ts"] == ts), None)
+
+    def shown(self, channel, message):
+        """A message with what its thread adds to it."""
+        replies = [m for m in self.messages[channel] if m.get("thread_ts") == message["ts"] and m["ts"] != message["ts"]]
+        if not replies:
+            return message
+        return {**message, "thread_ts": message["ts"], "reply_count": len(replies), "latest_reply": replies[-1]["ts"],
+                "reply_users": list(dict.fromkeys(m["user"] for m in replies))}
+
+    def top(self, channel):
+        return [self.shown(channel, m) for m in self.messages.get(channel, []) if m.get("thread_ts", m["ts"]) == m["ts"]]
+
+    def channel(self, ident):
+        last = self.read.get(ident, "0000000000.000000")
+        if ident in CHANNELS:
+            name, private, topic, members = CHANNELS[ident]
+            return {"id": ident, "name": name, "is_channel": True, "is_private": private, "is_member": ident in self.joined, "created": START - 9000000,
+                    "topic": {"value": topic}, "purpose": {"value": f"Everything about {name}"}, "num_members": len(members), "last_read": last}
+        if ident in NOT_MINE:
+            name, topic, count = NOT_MINE[ident]
+            return {"id": ident, "name": name, "is_channel": True, "is_private": False, "is_member": ident in self.joined, "created": START - 9000000,
+                    "topic": {"value": topic}, "purpose": {"value": ""}, "num_members": count, "last_read": last}
+        if ident in GROUPS:
+            name, members = GROUPS[ident]
+            return {"id": ident, "name": name, "is_mpim": True, "is_private": True, "members": members, "num_members": len(members), "last_read": last}
+        if ident in DMS:
+            return {"id": ident, "is_im": True, "user": DMS[ident], "last_read": last}
+        return None
+
+    def counts(self, idents):
+        out = []
+        for ident in idents:
+            top = self.top(ident)
+            latest = top[-1]["ts"] if top else "0000000000.000000"
+            new = [m for m in top if m["ts"] > self.read[ident] and m["user"] != ME]
+            mentions = len(new) if ident[0] in "DG" else sum(f"<@{ME}>" in m["text"] or "<!here>" in m["text"] for m in new)
+            out.append({"id": ident, "last_read": self.read[ident], "latest": latest, "has_unreads": bool(new), "mention_count": mentions})
+        return out
+
+    # -- Methods --
+
+    def answer(self, method, p):
+        """The JSON answer to a Web API method; `p` holds the form fields."""
+        handler = getattr(self, "do_" + method.replace(".", "_"), None)
+        if handler is None:
+            print(f"demo: unknown method {method}", flush=True)
+            self.unknown.append(method)
+            return {"ok": False, "error": "unknown_method"}
+        with self.lock:
+            out = handler(p)
+        return out if "ok" in out else {"ok": True, **out}
+
+    def do_auth_test(self, p):
+        return {"url": "https://acme.slack.com/", "team": "Acme", "user": "ada", "team_id": "T1", "user_id": ME}
+
+    def do_users_list(self, p):
+        return {"members": [self.user(i) for i in PEOPLE], "response_metadata": {"next_cursor": ""}}
+
+    def do_users_conversations(self, p):
+        idents = [c for c in [*CHANNELS, *NOT_MINE] if c in self.joined] + list(GROUPS) + list(DMS)
+        # Two pages, so that following the cursor is tried too.
+        half = len(idents) // 2
+        first = not p.get("cursor")
+        page = idents[:half] if first else idents[half:]
+        return {"channels": [self.channel(c) for c in page], "response_metadata": {"next_cursor": "second" if first else ""}}
+
+    def do_usergroups_list(self, p):
+        return {"usergroups": [{"id": "S1", "handle": "shop-team", "name": "Shop team", "users": [ME, "U2", "U3"]}]}
+
+    def do_team_info(self, p):
+        return {"team": {"id": "T1", "name": "Acme", "domain": "acme", "icon": {"image_default": False, "image_68": f"{self.base}/pictures/T1-88.png", "image_88": f"{self.base}/pictures/T1-88.png"}}}
+
+    def do_emoji_list(self, p):
+        return {"emoji": {"shipit": f"{self.base}/pictures/shipit-64.png", "ship": "alias:shipit"}}
+
+    def do_dnd_info(self, p):
+        return {"dnd_enabled": False, "snooze_enabled": False}
+
+    def do_dnd_setSnooze(self, p):
+        return {"snooze_enabled": True, "snooze_endtime": int(time.time()) + int(p["num_minutes"]) * 60}
+
+    def do_dnd_endSnooze(self, p):
+        return {}
+
+    def do_client_counts(self, p):
+        return {"channels": self.counts(c for c in self.joined if c in self.messages), "mpims": self.counts(GROUPS), "ims": self.counts(DMS), "threads": {"has_unreads": True, "mention_count": 0}}
+
+    def do_client_channels(self, p):
+        return {
+            "channels": {"channels": [], "is_open": ["D1", "D2", "D3", "D4", "G1"], "ims": [], "mpims": [self.channel(g) for g in GROUPS]},
+            "sections": {"channel_sections": [
+                {"channel_section_id": "L1", "type": "stars", "name": "", "emoji": "", "channel_ids": self.stars},
+                {"channel_section_id": "L2", "type": "standard", "name": "Shop", "emoji": "shopping_trolley", "channel_ids": ["C4", "C2"]},
+                {"channel_section_id": "L3", "type": "channels", "name": "Channels", "emoji": "", "channel_ids": []},
+                {"channel_section_id": "L4", "type": "direct_messages", "name": "Direct messages", "emoji": "", "channel_ids": []},
+                {"channel_section_id": "L5", "type": "recent_apps", "name": "Apps", "emoji": "", "channel_ids": []},
+            ]},
+        }
+
+    def do_users_prefs_get(self, p):
+        return {"prefs": {"muted_channels": "", "all_notifications_prefs": json.dumps({"channels": {c: {"muted": True} for c in sorted(self.muted)}, "global": {}})}}
+
+    def do_users_prefs_setNotifications(self, p):
+        if p["name"] != "muted":
+            return {"ok": False, "error": "invalid_name"}
+        (self.muted.add if p["value"] == "true" else self.muted.discard)(p["channel_id"])
+        return {}
+
+    def do_conversations_history(self, p):
+        if p["channel"] not in self.messages:
+            return {"ok": False, "error": "channel_not_found"}
+        inclusive = p.get("inclusive") == "true"
+        latest, oldest = float(p.get("latest", "inf")), float(p.get("oldest", 0))
+        fits = lambda ts: oldest < ts < latest or inclusive and ts in (oldest, latest)
+        found = [m for m in self.top(p["channel"]) if fits(float(m["ts"]))][::-1]
+        limit = int(p.get("limit", 100))
+        return {"messages": found[:limit], "has_more": len(found) > limit}
+
+    def do_conversations_replies(self, p):
+        channel, ts = p["channel"], p["ts"]
+        asked = self.find(channel, ts)
+        if asked is None:
+            return {"ok": False, "error": "thread_not_found"}
+        parent = asked.get("thread_ts", ts)
+        found = [self.shown(channel, m) for m in self.messages[channel] if m["ts"] == parent or m.get("thread_ts") == parent]
+        if "oldest" in p:
+            found = [m for m in found if m["ts"] == parent or float(p["oldest"]) <= float(m["ts"]) <= float(p.get("latest", "inf"))]
+        return {"messages": found, "has_more": False}
+
+    def do_conversations_members(self, p):
+        ident = p["channel"]
+        members = CHANNELS[ident][3] if ident in CHANNELS else GROUPS[ident][1] if ident in GROUPS else [ME, DMS.get(ident, ME)]
+        return {"members": members}
+
+    def do_conversations_info(self, p):
+        found = self.channel(p["channel"])
+        return {"channel": found} if found else {"ok": False, "error": "channel_not_found"}
+
+    def do_conversations_list(self, p):
+        return {"channels": [self.channel(c) for c in [*CHANNELS, *NOT_MINE] if c != "C5"]}
+
+    def do_conversations_mark(self, p):
+        self.read[p["channel"]] = p["ts"]
+        kind = "im_marked" if p["channel"][0] == "D" else "channel_marked"
+        left = self.counts([p["channel"]])[0]
+        self.push({"type": kind, "channel": p["channel"], "ts": p["ts"], "unread_count_display": int(left["has_unreads"]), "mention_count_display": left["mention_count"]})
+        return {}
+
+    def do_conversations_open(self, p):
+        users = p["users"].split(",")
+        for ident, user in DMS.items():
+            if users == [user]:
+                return {"channel": self.channel(ident)}
+        return {"channel": self.channel("G1")}
+
+    def do_conversations_join(self, p):
+        self.joined.add(p["channel"])
+        self.messages.setdefault(p["channel"], [])
+        self.read.setdefault(p["channel"], "0000000000.000000")
+        return {"channel": self.channel(p["channel"])}
+
+    def do_conversations_leave(self, p):
+        self.joined.discard(p["channel"])
+        return {}
+
+    def do_conversations_create(self, p):
+        ident = f"C{100 + len(NOT_MINE)}"
+        NOT_MINE[ident] = (p["name"], "", 1)
+        return self.do_conversations_join({"channel": ident})
+
+    def do_conversations_setTopic(self, p):
+        self.push({"type": "message", "subtype": "channel_topic", "channel": p["channel"], "user": ME, "topic": p["topic"], "text": f"set the channel topic: {p['topic']}", "ts": self.now()})
+        return {}
+
+    def now(self):
+        return f"{time.time():.6f}"
+
+    def do_chat_postMessage(self, p):
+        if not p.get("text"):
+            return {"ok": False, "error": "no_text"}
+        message = self.message(ME, p["text"], self.now(), {})
+        if p.get("thread_ts"):
+            message |= {"thread_ts": p["thread_ts"]}
+        self.put(p["channel"], message)
+        self.push({**message, "channel": p["channel"]})
+        return {"channel": p["channel"], "ts": message["ts"], "message": message}
+
+    def do_chat_update(self, p):
+        message = self.find(p["channel"], p["ts"])
+        if message is None or message["user"] != ME:
+            return {"ok": False, "error": "cant_update_message"}
+        message |= {"text": p["text"], "edited": {"user": ME, "ts": self.now()}}
+        self.push({"type": "message", "subtype": "message_changed", "channel": p["channel"], "message": self.shown(p["channel"], message)})
+        return {"channel": p["channel"], "ts": p["ts"], "text": p["text"]}
+
+    def do_chat_delete(self, p):
+        message = self.find(p["channel"], p["ts"])
+        if message is None:
+            return {"ok": False, "error": "message_not_found"}
+        self.messages[p["channel"]].remove(message)
+        self.push({"type": "message", "subtype": "message_deleted", "channel": p["channel"], "deleted_ts": p["ts"]})
+        return {}
+
+    def react(self, p, user, add):
+        message = self.find(p["channel"], p["timestamp"])
+        if message is None:
+            return {"ok": False, "error": "message_not_found"}
+        found = message.setdefault("reactions", [])
+        entry = next((r for r in found if r["name"] == p["name"]), None)
+        if add == bool(entry and user in entry["users"]):
+            return {"ok": False, "error": "already_reacted" if add else "no_reaction"}
+        if add and entry is None:
+            entry = {"name": p["name"], "users": [], "count": 0}
+            found.append(entry)
+        (entry["users"].append if add else entry["users"].remove)(user)
+        entry["count"] = len(entry["users"])
+        if not entry["users"]:
+            found.remove(entry)
+        self.push({"type": "reaction_added" if add else "reaction_removed", "user": user, "reaction": p["name"], "item_user": message["user"],
+                   "item": {"type": "message", "channel": p["channel"], "ts": p["timestamp"]}})
+        return {}
+
+    def do_reactions_add(self, p):
+        return self.react(p, ME, True)
+
+    def do_reactions_remove(self, p):
+        return self.react(p, ME, False)
+
+    def do_pins_list(self, p):
+        return {"items": [{"type": "message", "channel": p["channel"], "message": self.find(p["channel"], ts)} for ts in self.pinned.get(p["channel"], []) if self.find(p["channel"], ts)]}
+
+    def do_pins_add(self, p):
+        self.pinned.setdefault(p["channel"], []).append(p["timestamp"])
+        return {}
+
+    def do_pins_remove(self, p):
+        self.pinned[p["channel"]] = [ts for ts in self.pinned.get(p["channel"], []) if ts != p["timestamp"]]
+        return {}
+
+    def do_saved_list(self, p):
+        return {"saved_items": [{"item_type": "message", "item_id": c, "ts": ts, "state": "in_progress", "date_created": START} for c, ts in self.saved], "counts": {"uncompleted_count": len(self.saved)}}
+
+    def do_saved_add(self, p):
+        self.saved.insert(0, (p["item_id"], p["ts"]))
+        return {}
+
+    def do_saved_delete(self, p):
+        self.saved = [s for s in self.saved if s != (p["item_id"], p["ts"])]
+        return {}
+
+    def do_search_modules_messages(self, p):
+        words = p["query"].lower().split()
+        items = []
+        for channel, messages in self.messages.items():
+            for m in messages:
+                if all(w in m["text"].lower() for w in words):
+                    link = f"https://acme.slack.com/archives/{channel}/p{m['ts'].replace('.', '')}"
+                    if m.get("thread_ts", m["ts"]) != m["ts"]:
+                        link += f"?thread_ts={m['thread_ts']}&cid={channel}"
+                    name = CHANNELS[channel][0] if channel in CHANNELS else GROUPS[channel][0] if channel in GROUPS else DMS.get(channel, channel)
+                    items.append({"channel": {"id": channel, "name": name, "is_im": channel[0] == "D", "is_mpim": channel[0] == "G"}, "messages": [{**m, "permalink": link}]})
+        items.sort(key=lambda i: -float(i["messages"][0]["ts"]))
+        return {"module": "messages", "query": p["query"], "items": items[: int(p.get("count", 20))], "pagination": {"total_count": len(items), "page": 1, "page_count": 1}}
+
+    def do_subscriptions_thread_getView(self, p):
+        threads = []
+        for channel in self.messages:
+            for m in self.top(channel):
+                if m.get("reply_count"):
+                    replies = [r for r in self.messages[channel] if r.get("thread_ts") == m["ts"] and r["ts"] != m["ts"]]
+                    threads.append({"root_msg": {**m, "channel": channel}, "unread_replies": [], "latest_replies": replies[-2:]})
+        return {"threads": threads, "has_more": False, "total_unread_replies": 0}
+
+    def do_files_list(self, p):
+        wanted = [f for c, ms in self.messages.items() if p.get("channel", c) == c for m in ms for f in m.get("files", [])]
+        if not p.get("channel"):
+            wanted.append(self.file("F4"))
+        return {"files": list({f["id"]: f for f in wanted}.values())}
+
+    def do_files_getUploadURLExternal(self, p):
+        ident = f"F{100 + len(self.uploads)}"
+        self.uploads[ident] = (p["filename"], 0, 0)
+        return {"file_id": ident, "upload_url": f"{self.base}/upload/{ident}"}
+
+    def do_files_completeUploadExternal(self, p):
+        files = [f["id"] for f in json.loads(p["files"])]
+        message = self.message(ME, p.get("initial_comment", ""), self.now(), {"files": files})
+        if p.get("thread_ts"):
+            message["thread_ts"] = p["thread_ts"]
+        self.put(p["channel_id"], message)
+        self.push({**message, "channel": p["channel_id"]})
+        return {"files": [self.file(f) for f in files]}
+
+    def do_bookmarks_list(self, p):
+        if p["channel_id"] != "C3":
+            return {"bookmarks": []}
+        return {"bookmarks": [{"id": "Bk1", "title": "Release plan", "link": "https://example.com/plan", "emoji": ":rocket:"}, {"id": "Bk2", "title": "Dashboard", "link": "https://example.com/board", "emoji": ""}]}
+
+    def do_stars_add(self, p):
+        self.stars.append(p["channel"])
+        self.push({"type": "star_added", "user": ME, "item": {"type": "channel", "channel": p["channel"]}})
+        return {}
+
+    def do_stars_remove(self, p):
+        self.stars = [c for c in self.stars if c != p["channel"]]
+        self.push({"type": "star_removed", "user": ME, "item": {"type": "channel", "channel": p["channel"]}})
+        return {}
+
+    def do_presence_set(self, p):
+        self.push({"type": "manual_presence_change", "presence": p["presence"]})
+        return {}
+
+    def do_users_profile_set(self, p):
+        status = json.loads(p["profile"])
+        person = PEOPLE[ME]
+        PEOPLE[ME] = (*person[:3], status["status_emoji"], status["status_text"], person[5])
+        return {"profile": self.user(ME)["profile"]}
+
+    def do_rtm_connect(self, p):
+        return {"url": self.base.replace("http://", "ws://") + "/live", "self": {"id": ME}, "team": {"id": "T1"}}
+
+    def edge(self, path, body):
+        if path != "users/info":
+            self.unknown.append(path)
+            return {"ok": False, "error": "unknown_method"}
+        return {"ok": True, "results": [self.user(i) for i in body["updated_ids"] if i in PEOPLE], "failed_ids": [i for i in body["updated_ids"] if i not in PEOPLE]}
+
+    # -- Live events --
+
+    def push(self, event):
+        for socket in list(self.sockets):
+            socket.send_text(json.dumps(event))
+
+    def play(self):
+        """What happens by itself a moment after the app connects."""
+        steps = [
+            (1.5, lambda: self.push({"type": "presence_change", "presence": "active", "users": ["U2", "U3"]})),
+            (1.0, lambda: self.push({"type": "user_typing", "channel": "C3", "user": "U2"})),
+            (1.5, self.hear),
+            (0.5, lambda: self.react({"channel": "C3", "timestamp": stamp(12), "name": "tada"}, "U5", True)),
+            (0.5, lambda: self.push({"type": "desktop_notification", "title": "Acme", "subtitle": "Linus Moreau", "content": "Can you join us?", "channel": "D3", "ts": stamp(0), "launchUri": "", "is_shared": False})),
+        ]
+        for wait, step in steps:
+            time.sleep(wait)
+            with self.lock:
+                step()
+
+    def hear(self):
+        message = self.put("C3", self.message("U2", "The release is out. Thank you all!", self.now(), {}))
+        self.push({**message, "channel": "C3"})
+
+
+class Socket:
+    """The server side of one WebSocket, with text frames only."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.lock = threading.Lock()
+
+    def send_frame(self, code, data):
+        size = len(data)
+        head = bytes([0x80 | code]) + (bytes([size]) if size < 126 else b"\x7e" + struct.pack(">H", size) if size < 65536 else b"\x7f" + struct.pack(">Q", size))
+        try:
+            with self.lock:
+                self.handler.wfile.write(head + data)
+                self.handler.wfile.flush()
+        except OSError:
+            pass
+
+    def send_text(self, text):
+        self.send_frame(1, text.encode())
+
+    def frames(self):
+        read = self.handler.rfile.read
+        while True:
+            head = read(2)
+            if len(head) < 2:
+                return
+            size = head[1] & 127
+            if size == 126:
+                size = struct.unpack(">H", read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", read(8))[0]
+            mask = read(4)
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(read(size)))
+            code = head[0] & 15
+            if code == 8:
+                self.send_frame(8, data[:2])
+                return
+            if code == 9:
+                self.send_frame(10, data)
+            elif code == 1:
+                yield json.loads(data)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    slack = None  # set by `serve`
+
+    def note(self, what):
+        if self.slack.log:
+            with self.slack.lock:
+                self.slack.log.write(what + "\n")
+                self.slack.log.flush()
+
+    def reply(self, body, kind="application/json; charset=utf-8", status=200):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        parts = urlsplit(self.path).path.strip("/").split("/")
+        if parts[0] == "upload":
+            self.note(f"upload {parts[1]} {len(body)} bytes")
+            return self.reply(b"OK", "text/plain")
+        if parts[0] == "cache":
+            asked = json.loads(body)
+            self.note(f"edge {'/'.join(parts[2:])} {json.dumps({k: v for k, v in asked.items() if k != 'token'})}")
+            return self.reply(self.slack.edge("/".join(parts[2:]), asked) if asked.get("token") else {"ok": False, "error": "not_authed"})
+        fields = {k: v[0] for k, v in parse_qs(body.decode(), keep_blank_values=True).items()}
+        signed = fields.pop("token", "") != "" and "d=" in self.headers.get("Cookie", "")
+        self.note(f"{parts[-1]} {json.dumps(fields, ensure_ascii=False)}")
+        if not signed:
+            return self.reply({"ok": False, "error": "not_authed"})
+        try:
+            self.reply(self.slack.answer(parts[-1], fields))
+        except KeyError as missing:
+            print(f"demo: {parts[-1]} needs {missing}", flush=True)
+            self.reply({"ok": False, "error": "invalid_arguments"})
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path == "/live" and "websocket" in self.headers.get("Upgrade", "").lower():
+            return self.live()
+        if path.startswith("/pictures/"):
+            name = path.rsplit("/", 1)[1].removesuffix(".png")
+            ident = name.split("-")[0]
+            if ident in FILES:
+                _, width, height = FILES[ident]
+                return self.reply(self.slack.picture(name, max(width // 2, 1), max(height // 2, 1), (0x3A, 0x4C, 0x7A) if ident != "F3" else (0x4F, 0x7A, 0x5C)), "image/png")
+            size = int(name.split("-")[1]) if "-" in name else 72
+            return self.reply(self.slack.picture(name, size, size, PEOPLE[ident][5] if ident in PEOPLE else (0x6C, 0x6F, 0x7E)), "image/png")
+        self.reply(b"", "text/plain", 404)
+
+    def live(self):
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+        self.end_headers()
+        self.close_connection = True
+        socket = Socket(self)
+        self.slack.sockets.append(socket)
+        self.note("live connected")
+        socket.send_text(json.dumps({"type": "hello", "region": "local", "start": True, "host_id": "demo"}))
+        threading.Thread(target=self.slack.play, daemon=True).start()
+        try:
+            for frame in socket.frames():
+                self.note(f"live {json.dumps(frame)}")
+                if frame.get("type") == "ping":
+                    socket.send_text(json.dumps({"type": "pong", "reply_to": frame.get("id")}))
+                elif frame.get("type") == "presence_sub":
+                    socket.send_text(json.dumps({"type": "presence_change", "presence": "active", "users": [i for i in frame["ids"] if i in ("U1", "U4")]}))
+        except OSError:
+            pass
+        self.slack.sockets.remove(socket)
+
+    def log_message(self, *_):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+def serve(log=None):
+    """Starts the server on a free port. Returns it and its state."""
+    server = Server(("127.0.0.1", 0), Handler)
+    slack = Slack(f"http://127.0.0.1:{server.server_port}", log)
+    server.RequestHandlerClass = type("Bound", (Handler,), {"slack": slack})
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, slack
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", nargs="?")
+    parser.add_argument("--drive", help="steps for the app to run, see src/drive.blood")
+    parser.add_argument("--signed-out", action="store_true")
+    parser.add_argument("args", nargs="*", help="passed on to the app")
+    options = parser.parse_args()
+    LOG.parent.mkdir(exist_ok=True)
+    with LOG.open("w") as log, tempfile.TemporaryDirectory(prefix="relay-demo-") as home:
+        _, slack = serve(log)
+        if not options.binary:
+            print(slack.base, flush=True)
+            try:
+                threading.Event().wait()
+            except KeyboardInterrupt:
+                return 0
+        env = {**os.environ, "HOME": home, "RELAY_API_BASE": slack.base}
+        if options.drive:
+            env["RELAY_DRIVE"] = str(Path(options.drive).resolve())
+        if options.signed_out:
+            env["RELAY_SIGNED_OUT"] = "1"
+        code = subprocess.run([str(Path(options.binary).resolve()), *options.args], env=env).returncode
+        if slack.unknown:
+            print("demo: not answered: " + ", ".join(sorted(set(slack.unknown))))
+        return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

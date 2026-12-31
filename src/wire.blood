@@ -1,0 +1,174 @@
+/// Requests to Slack. `native/wire.m` adds the sign-in: no token ever gets here.
+namespace relay
+
+/// Safe from any thread; `wait` and `socket_next` block the one that calls them.
+shareable extern service Wire {
+    fn start() -> i32 = "relay_start";
+    /// Talking to a test server on this Mac.
+    fn fake() -> i32 = "relay_fake";
+    fn teams() -> u64 = "relay_teams";
+    fn send(kind: u32, target: [u8], body: [u8]) -> u64 = "relay_send";
+    fn wait(id: u64) -> i32 = "relay_wait";
+    fn retry_after(id: u64) -> i32 = "relay_retry_after";
+    fn size(id: u64) -> u64 = "relay_size";
+    fn take(id: u64, mut out: [u8]) = "relay_take";
+    fn socket_open(url: [u8]) -> i32 = "relay_socket_open";
+    fn socket_next(ms: u32) -> i64 = "relay_socket_next";
+    fn socket_take(mut out: [u8]) = "relay_socket_take";
+    fn socket_send(text: [u8]) = "relay_socket_send";
+}
+
+const TO_API: u32 = 1
+const TO_EDGE: u32 = 2
+const TO_FILE: u32 = 3
+const TO_UPLOAD: u32 = 4
+
+pub struct Answer { status: i32, body: Vec<u8>, retry: u64 }
+
+fn answer_of(id: u64) -> Answer needs { Wire } {
+    let status = Wire.wait(id)
+    let retry = std.num.max(Wire.retry_after(id), 0).to_u64()
+    let body = Vec.filled<u8>(Wire.size(id), 0)
+    Wire.take(id, mut body)
+    Answer { status, body, retry }
+}
+
+@derive(std.Json)
+pub struct Team { id: str, name: str, host: str, active: bool }
+
+pub fn teams() -> Vec<Team> needs { Wire } { std.json.decode_bytes<Vec<Team>>(answer_of(Wire.teams()).body) ?? [] }
+
+@derive(Show)
+pub enum ApiError {
+    /// Slack answered, but with `ok: false`. Retrying will not help.
+    Slack { method: str, code: str }
+    Net { text: str }
+}
+
+pub fn ApiError.text(e: ApiError) -> str {
+    match e {
+        .Net { text } => text.clone()
+        .Slack { method, code } => friendly(code) ?? "Slack $method: $code"
+    }
+}
+
+pub fn ApiError.is_code(e: ApiError, want: str) -> bool {
+    if e is .Slack { code, .. } { code == want } else { false }
+}
+
+/// Slack no longer accepts the saved sign-in.
+pub fn ApiError.signed_out(e: ApiError) -> bool {
+    e.is_code("invalid_auth") || e.is_code("not_authed") || e.is_code("token_revoked") || e.is_code("token_expired") || e.is_code("account_inactive")
+}
+
+fn friendly(code: str) -> Option<str> {
+    let table: [(str, str); 17] = [
+        ("not_in_channel", "you are not in this channel")
+        ("channel_not_found", "this conversation is not available")
+        ("is_archived", "this channel is archived")
+        ("restricted_action", "your workspace does not allow this")
+        ("msg_too_long", "the message is too long")
+        ("cant_update_message", "this message can no longer be edited")
+        ("edit_window_closed", "this message can no longer be edited")
+        ("cant_delete_message", "this message cannot be deleted")
+        ("name_taken", "that channel name is already taken")
+        ("invalid_name_specials", "channel names use lowercase letters, numbers, - and _")
+        ("invalid_name", "channel names use lowercase letters, numbers, - and _")
+        ("feature_not_enabled", "this workspace does not have this feature")
+        ("token_revoked", "you are signed out of Slack")
+        ("invalid_auth", "you are signed out of Slack")
+        ("account_inactive", "you are signed out of Slack")
+        ("not_authed", "you are signed out of Slack")
+        ("ratelimited", "Slack asked us to slow down")
+    ]
+    for t in table { if t.0 == code { return .Some(t.1.clone()) } }
+    .None
+}
+
+/// `k1=v1&k2=v2`, percent-encoded.
+pub fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if out.len() > 0 { out.push("&") }
+        push_encoded(mut out, p.0)
+        out.push("=")
+        push_encoded(mut out, p.1)
+    }
+    out
+}
+
+fn push_encoded(mut out: str, s: str) {
+    let b: [u8] = s
+    for c in b {
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) }
+        else { out.push("%"); out.push_hex_u64_upper(c.to_u64(), 2) }
+    }
+}
+
+/// `s` as a JSON string.
+pub fn q(s: str) -> str { std.json.encode(s) }
+
+/// One of several reads made side by side.
+pub struct Ask { method: str, params: Vec<(str, str)> = [] }
+
+fn Ask.send(k: Ask) -> u64 needs { Wire } { Wire.send(TO_API, k.method, form(k.params)) }
+
+fn Ask.read(k: Ask, a: Answer) -> std.json.Value fails { ApiError } {
+    if a.status <= 0 { fail .Net { text: "no connection to Slack" } }
+    let v = std.json.Value.parse_bytes(a.body) ?? fail .Net { text: "${k.method}: unexpected answer from Slack" }
+    if jbool(v, "ok") { return v }
+    fail .Slack { method: k.method.clone(), code: first_of(jstr(v, "error"), "unknown_error", "") }
+}
+
+/// The answer to `id`. Slack did not process a request it was too busy for, so that one is safe to repeat.
+fn Ask.finish(k: Ask, id: u64) -> std.json.Value needs { Wire, std.sys.Clock } fails { ApiError } {
+    let a = answer_of(id)
+    for _ in 0..5u64 {
+        if a.status != 429 { return k.read(a)? }
+        sleep_ms(std.num.clamp(a.retry, 1, 60).to_i64() * 1000)
+        a = answer_of(k.send())
+    }
+    fail .Net { text: "${k.method}: still busy after several tries" }
+}
+
+pub fn call(method: str, params: Vec<(str, str)>) -> std.json.Value needs { Wire, std.sys.Clock } fails { ApiError } {
+    let k = Ask { method: method.clone(), params: params.clone() }
+    k.finish(k.send())?
+}
+
+/// Slack's cache of people, which knows guests from other companies too.
+pub fn call_edge(path: str, json: str) -> std.json.Value needs { Wire } fails { ApiError } {
+    Ask { method: path.clone() }.read(answer_of(Wire.send(TO_EDGE, path, json)))?
+}
+
+/// Makes all of these reads at the same time.
+pub fn call_all(asks: Vec<Ask>) -> Vec<Result<std.json.Value, ApiError>> needs { Wire, std.sys.Clock } {
+    let ids = [k.send() for k in asks]
+    [try asks[i].finish(ids[i]) for i in 0..asks.len()]
+}
+
+/// For what the app can do without.
+fn or_null(r: Result<std.json.Value, ApiError>) -> std.json.Value { match r { .Ok(v) => v.clone(), .Err(_) => .Null } }
+
+/// Every page of a listing, following Slack's cursors.
+pub fn call_pages(method: str, params: Vec<(str, str)>) -> Vec<std.json.Value> needs { Wire, std.sys.Clock } fails { ApiError } {
+    more_pages(method, params, [])?
+}
+
+/// The rest of a listing whose first pages are already here.
+pub fn more_pages(method: str, params: Vec<(str, str)>, move pages: Vec<std.json.Value>) -> Vec<std.json.Value> needs { Wire, std.sys.Clock } fails { ApiError } {
+    let cursor = ""
+    if pages.len() > 0 {
+        cursor = jstr2(pages[pages.len() - 1], "response_metadata", "next_cursor")
+        if cursor == "" { return pages }
+    }
+    loop {
+        let query = params.clone()
+        if cursor != "" { query.push(("cursor", cursor.clone())) }
+        let v = call(method, query)?
+        let next = jstr2(v, "response_metadata", "next_cursor")
+        pages.push(v)
+        if next == "" || next == cursor { return pages }
+        cursor = next
+    }
+}

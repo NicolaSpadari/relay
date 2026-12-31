@@ -1,0 +1,94 @@
+/// What the app remembers between launches, readable only by the user.
+namespace relay
+
+@derive(std.Json)
+pub struct SavedChannel {
+    id: str
+    name: str
+    kind: Kind
+    topic: str
+    members: Vec<str>
+    last_activity: f64
+    last_read: str
+    open: bool = true
+}
+
+/// Last known people and conversations, so the window is useful before Slack answers.
+@derive(std.Json)
+pub struct Snapshot { me: str, space: Workspace, users: Map<str, User>, channels: Vec<SavedChannel>, sections: Vec<Section> = [], muted: Vec<str> = [] }
+
+@derive(std.Json)
+pub struct Prefs {
+    last_channel: str = ""
+    /// Sidebar sections that are folded.
+    closed: Vec<str> = []
+    side_hidden: bool = false
+    drafts: Map<str, str> = Map.new()
+    recent_emoji: Vec<str> = []
+    notifications_off: bool = false
+    /// The window's place, relative to `display`.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 1240.0
+    h: f64 = 800.0
+    display: str = ""
+}
+
+
+/// `folder` is the app's own folder. Writes to a temporary file first, so a crash never leaves half a file.
+fn save_text(folder: str, name: str, text: [u8]) needs { std.sys.Fs } {
+    let path = "$folder/$name"
+    try {
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.make_dir_all(folder)? }
+        let tmp = "$path.tmp"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn load_snapshot(folder: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("$folder/workspace.json") ?? return .None
+    try { .Some(std.json.decode_bytes<Snapshot>(text)?) } catch { _ => .None }
+}
+
+pub fn save_snapshot(folder: str, s: Snapshot) needs { std.sys.Fs } { save_text(folder, "workspace.json", std.json.encode(s)) }
+
+pub fn load_prefs(folder: str) -> Prefs needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("$folder/prefs.json") ?? return Prefs {}
+    std.json.decode_bytes<Prefs>(text) ?? Prefs {}
+}
+
+pub fn save_prefs(folder: str, p: Prefs) needs { std.sys.Fs } { save_text(folder, "prefs.json", std.json.encode(p)) }
+
+pub fn forget_saved(folder: str) needs { std.sys.Fs } {
+    for name in ["workspace.json", "prefs.json", "fonts.json"] { std.sys.Fs.remove("$folder/$name") ?? () }
+}
+
+// -- Things that are slow to work out and rarely change --------------------------------------------
+
+/// Changes when macOS is updated.
+fn system_stamp() -> str needs { std.sys.Fs } { file_stamp("/System/Library/CoreServices/SystemVersion.plist") }
+
+fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    try { let s = std.sys.Fs.stat(path)?; "${s.len}:${s.modified.ns}:${s.inode};" } catch { std.sys.IoError { .. } => "-;" }
+}
+
+@derive(std.Json)
+struct SavedFonts { stamp: str, ascii: Vec<f32>, chars: Vec<u32>, widths: Vec<f32> }
+
+/// Measuring every character takes 40 ms, so the answers are kept until macOS changes.
+pub fn load_fonts(folder: str) -> Fonts needs { std.sys.Fs } {
+    let f = Fonts {}
+    let text = std.sys.Fs.read("$folder/fonts.json") ?? return f
+    let s = std.json.decode_bytes<SavedFonts>(text) ?? return f
+    if s.stamp != system_stamp() || s.ascii.len() != Fonts.ascii_len() || s.chars.len() != s.widths.len() { return f }
+    for i in 0..s.chars.len() { f.wide.insert(s.chars[i], s.widths[i]) }
+    f.ascii = s.ascii.clone()
+    f
+}
+
+pub fn save_fonts(folder: str, f: Fonts) needs { std.sys.Fs } {
+    save_text(folder, "fonts.json", std.json.encode(SavedFonts { stamp: system_stamp(), ascii: f.ascii.clone(), chars: f.wide.keys(), widths: f.wide.values() }))
+}
