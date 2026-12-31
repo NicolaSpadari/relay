@@ -223,7 +223,7 @@ test "the sidebar follows Slack's sections" {
     ]))
     let list = a.groups()
     // An empty section of one's own is left out, the two that collect the rest stay.
-    assert [g.name.clone() for g in list] == ["Starred", "🚀 Shop", "Channels", "Direct messages"]
+    assert [g.name.clone() for g in list] == ["Starred", "Shop", "Channels", "Direct messages"] && list[1].emoji == "🚀"
     let ids = [[a.chans[i].id.clone() for i in g.items] for g in list]
     assert ids == [["D1"], ["C2"], ["C1"], []]
     // A closed DM comes back with its next message, and a star moves a channel up.

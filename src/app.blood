@@ -351,7 +351,7 @@ pub fn App.permalink(a: App, id: str, ts: str, thread: str) -> str {
 }
 
 /// A group of the sidebar; `items` are indexes into `chans`.
-pub struct SideGroup { id: str, name: str, kind: SectionKind, items: Vec<u64> }
+pub struct SideGroup { id: str, name: str, emoji: str, kind: SectionKind, items: Vec<u64> }
 
 /// The sidebar as it is arranged in Slack, top to bottom. Without sections yet, channels and then DMs.
 pub fn App.groups(a: App) -> Vec<SideGroup> {
@@ -370,7 +370,7 @@ pub fn App.groups(a: App) -> Vec<SideGroup> {
             let rest = s.kind == .Channels && !c.kind.is_dm() || s.kind == .Dms && c.kind.is_dm()
             if s.ids.contains(c.id) || (rest && !placed.contains(c.id)) { items.push(i) }
         }
-        if items.len() > 0 || s.kind == .Channels || s.kind == .Dms { out.push(SideGroup { id: s.id.clone(), name: if s.emoji == "" { s.name.clone() } else { "${s.emoji} ${s.name}" }, kind: s.kind, items }) }
+        if items.len() > 0 || s.kind == .Channels || s.kind == .Dms { out.push(SideGroup { id: s.id.clone(), name: s.name.clone(), emoji: s.emoji.clone(), kind: s.kind, items }) }
     }
     out
 }

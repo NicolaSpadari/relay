@@ -307,6 +307,7 @@ fn section(a: App, t: Theme, mut v: ui.View<Msg>, g: SideGroup) {
         let over = v.hover_within(v.scope_id())
         v.row("open", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, gap: 5.0 }) { mut v =>
             v.on_click(.Section(g.id.clone()))
+            if g.emoji != "" { emoji(a, mut v, "e", g.emoji, 11.0, t.faint) }
             line(a, mut v, "l", g.name, 11.0, SEMI, t.faint, 170.0)
             if folded || over { sym(mut v, "i", if folded { "chevron.right" } else { "chevron.down" }, 12.0, 8.0, t.faint) }
         }

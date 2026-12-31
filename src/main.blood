@@ -270,7 +270,7 @@ fn App.want_pictures(mut a: App) {
     let me = a.me.clone()
     a.want_face(me)
     let peers: Vec<str> = []
-    for g in a.groups() { for i in g.items { peers.push(a.chans[i].peer(a.me)) } }
+    for g in a.groups() { a.want_emoji(g.emoji); for i in g.items { peers.push(a.chans[i].peer(a.me)) } }
     if a.popup is .Switcher { for j in a.jumps() { if j.0 == 2 { peers.push(j.1.clone()) } } }
     if a.popup is .NewMessage { peers.append_move(a.people()) }
     for s in a.main.items { peers.push(s.user_id.clone()) }

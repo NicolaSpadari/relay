@@ -89,12 +89,6 @@ blood build relay.main -o target/relay
 ./script/demo target/relay
 ```
 
-## Credits
-
-Much of the text layout, the message list and the composer comes from [blood-slack](https://github.com/root-daemon/blood-slack)
-by root-daemon. The look follows [Kubyl](https://github.com/BirknerAlex/kubyl) by Alex Birkner. Emoji names come from [emoji-data](https://github.com/iamcal/emoji-data), the icon from
-[Teenyicons](https://github.com/teenyicons/teenyicons). All are MIT; their licenses are in `assets/licenses/`.
-
 ## License
 
 [MIT](LICENSE)

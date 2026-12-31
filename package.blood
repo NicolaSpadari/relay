@@ -2,7 +2,7 @@
 /// dropped files and the window's place.
 Package {
     name: "relay"
-    version: "1.0.0"
+    version: "1.0.1"
     toolchain: "0.0.28"
     src: "src"
     entry: "relay.main"
