@@ -196,9 +196,8 @@ pub fn box_lines(f: Fonts, text: str, slot: u8, width: f32) -> Vec<TextLine> {
             w = 0.0
             continue
         }
-        let d = text.decode_char(i)
-        let cw = f.char_w(slot, d.c)
-        if w + cw > width && d.c != 32 && i > start {
+        let (cw, len) = f.char_at(slot, text, i)
+        if w + cw > width && b[i] != ' ' && i > start {
             let cut = if last_break > start { last_break } else { i }
             out.push(TextLine { from: start, to: cut })
             start = cut
@@ -206,8 +205,8 @@ pub fn box_lines(f: Fonts, text: str, slot: u8, width: f32) -> Vec<TextLine> {
             w = f.width(slot, text[cut..i])
         }
         w += cw
-        i += d.len
-        if d.c == 32 { last_break = i }
+        i += len
+        if b[i - 1] == ' ' { last_break = i }
     }
     out.push(TextLine { from: start, to: n })
     out
@@ -225,11 +224,10 @@ pub fn offset_at(f: Fonts, text: str, slot: u8, l: TextLine, x: f32) -> u64 {
     let w: f32 = 0.0
     let i = l.from
     while i < l.to {
-        let d = text.decode_char(i)
-        let cw = f.char_w(slot, d.c)
+        let (cw, len) = f.char_at(slot, text, i)
         if w + cw / 2.0 > x { return i }
         w += cw
-        i += d.len
+        i += len
     }
     l.to
 }

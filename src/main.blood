@@ -318,6 +318,8 @@ fn App.lay_caret(mut a: App, mut r: ui.app.Runner<Win, Msg>) needs { Mac } {
     let now = Caret { x: at.x, y: at.y, w: at.w, lit: a.lit, dark: a.is_dark() }
     if now == a.caret_now { return }
     a.caret_now = now
+    // A key is drawn on the next turn, which would then wait for something else to happen before the caret moves.
+    r.wake_now()
     Mac.caret(at.x.to_f64(), at.y.to_f64(), at.w.to_f64(), at.h.to_f64(), if a.is_dark() { 1 } else { 0 })
 }
 

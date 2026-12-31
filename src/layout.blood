@@ -77,6 +77,20 @@ fn Fonts.char_w(f: Fonts, slot: u8, c: u32) -> f32 {
     }
 }
 
+/// Two of these letters make a flag.
+fn is_flag_letter(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+/// Width and bytes of the character at `i`. The mark that asks for an emoji belongs to the one before, which is wider for it.
+pub fn Fonts.char_at(f: Fonts, slot: u8, s: view str, i: u64) -> (f32, u64) {
+    let d = s.decode_char(i)
+    let end = i + d.len
+    if end < s.len() && s.byte(end) >= 128 {
+        let mark = s.decode_char(end)
+        if mark.c == 0xFE0F || (is_flag_letter(d.c) && is_flag_letter(mark.c)) { return (size_of(slot) * 10.0 / 7.0, d.len + mark.len) }
+    }
+    (f.char_w(slot, d.c), d.len)
+}
+
 /// Notes characters that still need measuring.
 pub fn Fonts.learn(mut f: Fonts, s: str) {
     if s.is_ascii() { return }
@@ -92,13 +106,13 @@ pub fn Fonts.width(f: Fonts, slot: u8, s: view str) -> f32 {
     let i: u64 = 0
     let n = b.len()
     while i < n {
-        if b[i] < 128 {
+        if b[i] < 128 && (i + 1 == n || b[i + 1] < 128) {
             w += if f.ready() { f.ascii[slot.to_u64() * 128 + b[i].to_u64()] } else { size_of(slot) * 0.5 }
             i += 1
         } else {
-            let d = s.decode_char(i)
-            w += f.char_w(slot, d.c)
-            i += d.len
+            let (cw, len) = f.char_at(slot, s, i)
+            w += cw
+            i += len
         }
     }
     w
@@ -111,11 +125,10 @@ pub fn Fonts.fit(f: Fonts, slot: u8, s: view str, width: f32) -> str {
     let w: f32 = 0.0
     let i: u64 = 0
     while i < s.len() {
-        let d = s.decode_char(i)
-        let cw = f.char_w(slot, d.c)
+        let (cw, len) = f.char_at(slot, s, i)
         if w + cw > room { break }
         w += cw
-        i += d.len
+        i += len
     }
     "${s[0..i]}…"
 }
@@ -157,14 +170,17 @@ fn is_symbol(c: u32) -> bool { (c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B00 && c
 /// Whether a character is an emoji rather than text.
 fn is_picture(c: u32, s: view str) -> bool { c >= 0x1F000 || (is_symbol(c) && c != 0x2713 && c != 0x2717) || s.contains("\u{fe0f}") }
 
+/// The room of an emoji in a message.
+const EMOJI_W: f32 = 21.0
+
 /// Wraps spans at `width`. Words stay whole unless one is wider than the line.
 pub fn wrap(f: Fonts, spans: Vec<Span>, width: f32) -> Vec<Line> {
     let out: Vec<Line> = []
     let line = Line {}
     for span in spans {
         if span.emoji != "" {
-            if line.w + 21.0 > width && line.runs.len() > 0 { out.push(std.mem.replace(mut line, Line {})) }
-            line.add(span.text, 21.0, TEXT, Span { emoji: ":${span.emoji}:", ..span.clone() })
+            if line.w + EMOJI_W > width && line.runs.len() > 0 { out.push(std.mem.replace(mut line, Line {})) }
+            line.add(span.text, EMOJI_W, TEXT, Span { emoji: ":${span.emoji}:", ..span.clone() })
             continue
         }
         let slot = span_slot(span.style)
@@ -183,21 +199,29 @@ pub fn wrap(f: Fonts, spans: Vec<Span>, width: f32) -> Vec<Line> {
             let word: f32 = 0.0
             while end < n && b[end] != ' ' && b[end] != '\n' {
                 let d = span.text.decode_char(end)
-                let loose = (d.c >= 0x2E80 && !(d.c >= 0x1F3FB && d.c <= 0x1F3FF)) || is_symbol(d.c)
+                let marked = end + d.len < n && b[end + d.len] >= 128 && span.text.decode_char(end + d.len).c == 0xFE0F
+                let loose = (d.c >= 0x2E80 && !(d.c >= 0x1F3FB && d.c <= 0x1F3FF)) || is_symbol(d.c) || marked
                 if loose && end > at { break }
                 word += f.char_w(slot, d.c)
                 end += d.len
                 if loose {
+                    if is_flag_letter(d.c) && end < n && b[end] >= 128 {
+                        let m = span.text.decode_char(end)
+                        if is_flag_letter(m.c) { end += m.len }
+                    }
                     // Keep joined emoji and variation marks together.
                     while end < n && b[end] >= 128 {
                         let m = span.text.decode_char(end)
                         if m.c == 0x200D { end += m.len; if end < n { end += span.text.decode_char(end).len }; continue }
-                        if m.c == 0xFE0F || (m.c >= 0x1F3FB && m.c <= 0x1F3FF) { end += m.len; continue }
+                        if m.c == 0xFE0F || m.c == 0x20E3 || (m.c >= 0x1F3FB && m.c <= 0x1F3FF) { end += m.len; continue }
                         break
                     }
                     break
                 }
             }
+            let picture = slot != MONO && end > at && is_picture(span.text.decode_char(at).c, span.text[at..end])
+            // As wide as it is drawn: the character alone can be a narrow sign of the text font.
+            if picture { word = EMOJI_W }
             let stop = end
             while stop < n && b[stop] == ' ' { stop += 1 }
             let spaces = f.char_w(slot, 32) * (stop - end).to_f32()
@@ -220,8 +244,8 @@ pub fn wrap(f: Fonts, spans: Vec<Span>, width: f32) -> Vec<Line> {
                     i += d.len
                 }
                 line.add(span.text[from..stop], w + spaces, slot, span)
-            } else if slot != MONO && end > at && is_picture(span.text.decode_char(at).c, span.text[at..end]) {
-                line.add(span.text[at..end], word + 1.0, slot, Span { emoji: span.text[at..end].clone(), ..span.clone() })
+            } else if picture {
+                line.add(span.text[at..end], word, slot, Span { emoji: span.text[at..end].clone(), ..span.clone() })
                 if stop > end { line.add(span.text[end..stop], spaces, slot, span) }
             } else {
                 line.add(span.text[at..stop], word + spaces, slot, span)

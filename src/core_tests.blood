@@ -251,3 +251,21 @@ test "videos and pictures of links and layouts" {
         assert m.files[0].video == "https://files.slack.com/v.mp4" && m.files[0].thumb.ok() && m.files[0].full.ok()
     }
 }
+
+test "a sign shown as an emoji takes the room of one" {
+    let f = Fonts {}
+    for _ in 0..SLOTS * 128 { f.ascii.push(8.0) }
+    // The scales alone are a narrow character of the text font.
+    f.wide.insert(0x2696, 8.4)
+    f.wide.insert(0x2139, 4.0)
+    let runs = wrap(f, [Span { text: "⚖️ Da decidere" }], 500.0)[0].runs
+    assert runs[0].emoji == "⚖️" && runs[1].x == runs[0].x + EMOJI_W
+    // Only the sign becomes a picture, not the word before it.
+    let info = wrap(f, [Span { text: "vedi:ℹ️ e 1️⃣" }], 500.0)[0].runs
+    assert info[0].text == "vedi:" && info[1].emoji == "ℹ️" && info[3].emoji == "1️⃣"
+    let flags = wrap(f, [Span { text: "🇮🇹🇫🇷 it" }], 500.0)[0].runs
+    assert flags[0].emoji == "🇮🇹" && flags[1].emoji == "🇫🇷" && flags[1].x == EMOJI_W
+    assert f.width(TEXT, "🇮🇹🇫🇷") == 40.0
+    assert f.width(TEXT, "a⚖️b") == 36.0 && f.width(TEXT, "a⚖b") < 25.0
+    assert offset_at(f, "⚖️b", TEXT, TextLine { from: 0, to: 7 }, 21.0) == 6
+}

@@ -477,6 +477,52 @@ fn side_items(a: App, groups: Vec<SideGroup>) -> Vec<SideItem> {
     out
 }
 
+fn side_view(a: App) -> f32 {
+    std.num.max(a.h - HEAD_H - INSET - SPACE_H - FOOT_H - (if a.prefs.side_hidden { RAIL_TOOLS_H } else { 0.0 }), 60.0)
+}
+
+/// Where the sidebar has to scroll to show the next unread conversation out of sight: the first one below, or else
+/// the first one above, so that going on reaches them all.
+fn App.side_unseen(a: App) -> Option<f32> {
+    if !a.chans.any({ c => c.unread > 0 && !a.is_muted(c.id) }) { return .None }
+    let thin = a.prefs.side_hidden
+    let items = side_items(a, a.groups())
+    let view = side_view(a)
+    let total: f32 = 8.0
+    for s in items { total += s.h(thin) }
+    let most = std.num.max(total - view, 0.0)
+    let y = std.num.min(a.lists[SIDE_LIST.to_u64()], most)
+    let above: Option<f32> = .None
+    let top: f32 = 0.0
+    for s in items {
+        let mid = top + s.h(thin) / 2.0
+        top += s.h(thin)
+        let .Chan(i) = s else { continue }
+        let c = a.chans[i]
+        if c.unread == 0 || a.is_muted(c.id) || (c.id == a.active && a.screen is .Channel) { continue }
+        let to = std.num.clamp(mid - view / 2.0, 0.0, most)
+        if mid > y + view { return .Some(to) }
+        if mid < y && above.is_none() { above = .Some(to) }
+    }
+    above
+}
+
+/// Floats at the top of what it scrolls. A `thin` one has the arrow only.
+fn jump_pill(mut v: ui.View<Msg>, seen: f32, icon: str, label: str, thin: bool, move msg: Msg) needs { Mac } {
+    if seen <= 0.0 { return }
+    v.col("jump-at", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(ACCENT_FILL)), shadow_blur: 8.0, shadow_alpha: 0.25, opacity: seen })
+        v.row("jump", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(if thin { 6.0 } else { 10.0 }, 0.0), style: st }) { mut v =>
+            v.on_click(msg)
+            hot(mut v, v.scope_id())
+            sym(mut v, "i", icon, 12.0, 9.0, rgb(WHITE))
+            if !thin { say(mut v, "l", label, 12.0, MED, rgb(WHITE)); return }
+            v.describe(0u8, label)
+            if v.hover_within(v.scope_id()) { Mac.hint(label) }
+        }
+    }
+}
+
 fn side_item(a: App, t: Theme, mut v: ui.View<Msg>, s: SideItem, groups: Vec<SideGroup>, mentions: u32, most: f32) needs { Mac } {
     match s {
         .Threads => side_link(t, mut v, "threads", "bubble.left.and.text.bubble.right", "Threads", a.screen == .Hits(.Threads), 0, a.prefs.side_hidden, .Hits(.Threads))
@@ -559,7 +605,7 @@ fn sidebar(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
     let items = side_items(a, groups)
     let mentions = a.news.all
     let thin = a.prefs.side_hidden
-    let view = std.num.max(a.h - HEAD_H - INSET - SPACE_H - FOOT_H - (if thin { RAIL_TOOLS_H } else { 0.0 }), 60.0)
+    let view = side_view(a)
     let total: f32 = 8.0
     for s in items { total += s.h(thin) }
     let most = std.num.max(total - view, 0.0)
@@ -577,11 +623,12 @@ fn sidebar(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
             }
             if thin { v.row("tools", ui.Box { h: .Fixed(RAIL_TOOLS_H), align: .Start, justify: .Center }) { mut v => side_tools(a, t, mut v) } }
             space_row(a, t, mut v)
-            v.col("list", ui.Box { h: .Fixed(view), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.stack("list", ui.Box { h: .Fixed(view), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 let at = ui.ListAt { first, end, anchor: first, top: top - y, sticky: .None, count: items.len() }
                 v.list("rows", ui.Box { h: .Fixed(view) }, at) { mut v =>
                     for k in first..end { v.col_ix(k, ui.Box { h: .Fixed(items[k].h(thin)), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => side_item(a, t, mut v, items[k], groups, mentions, most) } }
                 }
+                jump_pill(mut v, a.side_jump.glow(a.ms), if a.side_up { "arrow.up" } else { "arrow.down" }, "New messages", thin, .SideUnseen)
             }
             v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.List { which: SIDE_LIST, dy, most }), _ => .Pass } }
             me_row(a, t, mut v)
@@ -620,18 +667,7 @@ fn conversation(a: App, t: Theme, mut v: ui.View<Msg>) needs { Mac } {
                 }
             } else { feed(a, t, mut v, a.feed, false) }
             suggestions(a, t, mut v, .Main)
-            let seen = a.jump_glow()
-            if seen > 0.0 {
-                v.col("jump-at", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(ACCENT_FILL)), shadow_blur: 8.0, shadow_alpha: 0.25, opacity: seen })
-                    v.row("jump", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
-                        v.on_click(.Latest)
-                        hot(mut v, v.scope_id())
-                        sym(mut v, "i", "arrow.down", 12.0, 9.0, rgb(WHITE))
-                        say(mut v, "l", "Latest messages", 12.0, MED, rgb(WHITE))
-                    }
-                }
-            }
+            jump_pill(mut v, a.jump.glow(a.ms), "arrow.down", "Latest messages", false, .Latest)
         }
         composer(a, t, mut v, .Main)
     }

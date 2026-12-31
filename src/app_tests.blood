@@ -69,6 +69,40 @@ test "the sidebar builds the rows on screen and scrolls to the last one" {
     }
 }
 
+test "a button leads to unread conversations out of sight in the sidebar" {
+    provide { Mac } {
+        let a = sample()
+        for i in 0..80u64 { a.chans.push(Conversation { id: "X$i", name: "room-$i", kind: .Public }) }
+        let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        let pill = panes().child("side").child("card").child("list").child("jump-at").child("jump")
+        // C2 is unread, but on screen.
+        assert a.side_unseen() is .None
+        a.chans[a.find("X40") ?? 0].unread = 1
+        a.chans[a.find("X79") ?? 0].unread = 1
+        let _ = a.animate(1000)
+        assert a.animate(1090).0 && a.side_jump.glow(a.ms) > 0.2 && a.side_jump.glow(a.ms) < 0.8 && !a.side_up
+        let _ = a.animate(1400)
+        for id in ["X40", "X79"] {
+            w.invalidate()
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+            assert w.rect_of(side_row(a, id)) is .None
+            click(mut w, mut a, pill)
+            assert w.rect_of(side_row(a, id)) is .Some(_) && a.active == "C1"
+        }
+        // Past the last one it goes back to the top.
+        assert a.animate(1700).0 && a.side_up
+        a.update(.SideUnseen)
+        assert a.lists[SIDE_LIST.to_u64()] == 0.0
+        // Muted ones do not count, and without any left it fades out.
+        a.muted = ["X40", "X79"]
+        let _ = a.animate(2000)
+        let _ = a.animate(2400)
+        assert a.side_unseen() is .None && a.side_jump.glow(a.ms) == 0.0
+    }
+}
+
 fn has_send(a: App, text: str) -> bool {
     for c in a.out { if c is .Send { message, .. } { if message.text == text { return true } } }
     false
@@ -88,9 +122,9 @@ test "clicking, typing and scrolling reach the app" {
         w.input_with(mut a, .Wheel { x, y, dy: -900.0 }, draw, on)
         assert a.is_far()
         let _ = a.animate(1000)
-        assert a.animate(1090).0 && a.jump_glow() > 0.2 && a.jump_glow() < 0.8
+        assert a.animate(1090).0 && a.jump.glow(a.ms) > 0.2 && a.jump.glow(a.ms) < 0.8
         let _ = a.animate(1400)
-        assert a.jump_glow() == 1.0
+        assert a.jump.glow(a.ms) == 1.0
         w.invalidate()
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
         click(mut w, mut a, panes().child("stage").child("conversation").child("feed").child("jump-at").child("jump"))

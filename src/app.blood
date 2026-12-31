@@ -130,8 +130,13 @@ pub fn App.animate(mut a: App, now_ms: u64) -> (bool, u64) {
     a.moving = changed
     if changed { a.moving_ms = now; changed = false }
     a.ms = now_ms
-    if a.is_far() != a.jump_on { a.jump_on = !a.jump_on; a.jump_since = now_ms; changed = true }
-    if now_ms - a.jump_since < JUMP_FADE_MS + 32 && a.jump_since > 0 { changed = true; soon(mut next, 16) }
+    if a.jump.turn(a.is_far(), now_ms) { changed = true; soon(mut next, 16) }
+    let unseen = a.side_unseen()
+    if unseen is .Some(to) {
+        let up = to < a.lists[SIDE_LIST.to_u64()]
+        if up != a.side_up { a.side_up = up; changed = true }
+    }
+    if a.side_jump.turn(unseen.is_some(), now_ms) { changed = true; soon(mut next, 16) }
     if a.peek != "" {
         if a.peek_gone > 0 {
             let gone = now_ms - a.peek_gone
@@ -150,11 +155,20 @@ const JUMP_FADE_MS: u64 = 180
 
 fn smooth(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
 
-/// How much of the button to the latest messages is seen.
-fn App.jump_glow(a: App) -> f32 {
-    if a.jump_since == 0 { return 0.0 }
-    let k = smooth(std.num.min((a.ms - std.num.min(a.jump_since, a.ms)).to_f32() / JUMP_FADE_MS.to_f32(), 1.0))
-    if a.jump_on { k } else { 1.0 - k }
+/// A button that comes and goes softly.
+pub struct Fade { on: bool = false, since: u64 = 0 }
+
+/// Whether it is changing now.
+fn Fade.turn(mut f: Fade, on: bool, now_ms: u64) -> bool {
+    if on != f.on { f.on = on; f.since = now_ms }
+    f.since > 0 && now_ms - f.since < JUMP_FADE_MS + 32
+}
+
+/// How much of it is seen.
+fn Fade.glow(f: Fade, ms: u64) -> f32 {
+    if f.since == 0 { return 0.0 }
+    let k = smooth(std.num.min((ms - std.num.min(f.since, ms)).to_f32() / JUMP_FADE_MS.to_f32(), 1.0))
+    if f.on { k } else { 1.0 - k }
 }
 
 /// At least ten messages below what is on screen.
@@ -280,6 +294,8 @@ pub enum Msg {
     PopAt { popup: Popup, x: f32, y: f32 }
     /// Moves a long list; `most` is how far it can go.
     List { which: u8, dy: f32, most: f32 }
+    /// Scrolls the sidebar to the next unread conversation out of sight.
+    SideUnseen
     SelectFrom { ts: str, thread: bool, row: u64, x: f32, y: f32, clicks: u32 }
     SelectTo { row: u64, x: f32, y: f32 }
     SelectDone
@@ -346,8 +362,10 @@ pub struct App {
     /// What the Mac was told about the caret: place, width, `lit`, dark.
     caret_now: Caret = Caret {}
     /// The button that goes back to the latest messages, and since when it is there or gone.
-    jump_on: bool = false
-    jump_since: u64 = 0
+    jump: Fade = Fade {}
+    /// The button to unread conversations out of sight in the sidebar, and whether they are above.
+    side_jump: Fade = Fade {}
+    side_up: bool = false
     /// The person under the pointer: since when (0 after a click, which closes the card), since when no longer (0 while there), and whether the card is open.
     peek: str = ""
     peek_since: u64 = 0
@@ -2396,6 +2414,7 @@ pub fn App.update(mut a: App, move msg: Msg) {
             a.lists[which.to_u64()] = if to > most { most } else { to }
             if a.lists[which.to_u64()] < 0.0 { a.lists[which.to_u64()] = 0.0 }
         }
+        .SideUnseen => { if a.side_unseen() is .Some(to) { a.lists[SIDE_LIST.to_u64()] = to } }
         .SelectFrom { ts, thread, row, x, y, clicks } => {
             a.focus = if thread { .Reply } else { .Main }
             let at = a.spot(thread, row, x, y)
